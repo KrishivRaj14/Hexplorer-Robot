@@ -78,7 +78,7 @@ LIDAR_AHEAD = 0.30                # LiDAR is 0.30 m ahead of the body centre (re
 # Room needed around the body centre to turn in place. The body's corners
 # really sweep ~0.49 m; the default 0.25 m (set with --turn-room) means it
 # practically always just turns, like the previous owner's code.
-TURN_RADIUS = 0.45
+TURN_RADIUS = 0.35
 # Self-mask: where the robot's own body can show up, in LiDAR coordinates.
 # Body is behind the LiDAR (centre 0.30 m back, 0.43 m half-length) and 0.47 m
 # wide; ahead of the LiDAR we keep ignoring the first --xmin metres as before.
@@ -1012,7 +1012,7 @@ def run_sensor(a):
             if mem.cells:
                 kk = np.array(list(mem.cells.keys()), dtype=np.float64)
                 res["sweep"] = int((np.hypot((kk[:, 0] + 0.5) * mem.cell - ccx,
-                                             (kk[:, 1] + 0.5) * mem.cell - ccy) < 0.55).sum())
+                                             (kk[:, 1] + 0.5) * mem.cell - ccy) < TURN_RADIUS + 0.1).sum())
             else:
                 res["sweep"] = 0
             res.update(explorer.update(st["x"], st["y"], st["yaw"], mem,
@@ -1145,6 +1145,8 @@ class Brain:
         self.bad_since = None            # when sensor data first went missing
         self.side_dir = 0
         self.turn_target = None          # degrees to turn toward new floor (exploring)
+        self.uturn = False               # dead end: turn 180 and walk straight
+        self.explore_from = None         # no exploring turn until 1 m walked from here
         self.check_xy = None             # where it last looked for new floor
 
     def side_scores(self, m):
@@ -1248,6 +1250,12 @@ class Brain:
                 self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
                 self.turn_dir = self.choose_dir(m, side)
                 self.blocked = 0
+                rays = {r_[0]: r_ for r_ in (m.get("rays") or [])}
+                sides = [rays[dg][1] for dg in (45, 90, -45, -90) if dg in rays]
+                self.uturn = bool(sides) and max(sides) < 1.0
+                if self.uturn:
+                    self.turn_target = None
+                    say(f"DEAD END ({d:.2f} m ahead, no room left or right): U-turn")
                 say(f"OBSTACLE {d:.2f} m ({src}, {side_word(side)}): turning "
                     f"{'left' if self.turn_dir > 0 else 'right'}")
                 return 0.0, 0.0, 0.0, "stopping", None
@@ -1257,7 +1265,10 @@ class Brain:
             explore_wz = 0.0
             if hint is not None:
                 err = wrap(hint - m["yaw"])
-                if abs(err) > math.radians(70) and d > a.slow and m.get("sweep", 0) < 2:
+                walked_since = (math.hypot(m["x"] - self.explore_from[0], m["y"] - self.explore_from[1])
+                                if self.explore_from is not None else 9.0)
+                if (abs(err) > math.radians(70) and d > a.slow and m.get("sweep", 0) < 2
+                        and walked_since >= 1.0):
                     self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
                     self.turn_dir = 1 if err > 0 else -1
                     self.turn_target = abs(math.degrees(err))
@@ -1320,6 +1331,8 @@ class Brain:
         if m.get("tb", 0) >= 2:
             return 0.0, 0.0, 0.0, "", (f"STOPPED: something came within {TURN_RADIUS:.2f} m of the "
                                   f"body while turning, too tight to keep turning")
+        if self.uturn and deg >= 200:
+            return 0.0, 0.0, 0.0, "", "STOPPED: dead end and no way back either (boxed in)"
         if deg >= 360:
             return 0.0, 0.0, 0.0, "", "STOPPED: turned a full circle and still blocked (boxed in)"
         if new_frame:
@@ -1327,6 +1340,8 @@ class Brain:
             # direction at once, the camera lags up to 2 s and made it over-turn
             ld = m["l_front"] if m["l_front"] is not None else 9.0
             need, room = a.min_turn, a.slow
+            if self.uturn:
+                need, room = 170.0, a.stop          # half a turn, then go if 0.8 m is free
             if self.turn_target is not None:
                 hint = m.get("hint")
                 if deg > self.turn_target + 60:
@@ -1339,6 +1354,7 @@ class Brain:
         if self.clear >= a.clear_frames:
             self.state, self.fwd_start, self.backups = "FORWARD", None, 0
             self.turn_target, self.check_xy = None, (m["x"], m["y"])
+            self.uturn, self.explore_from = False, (m["x"], m["y"])
             say(f"Clear ({d:.2f} m) after turning {deg:.0f} deg: walking")
             return 0.0, 0.0, 0.0, "clear", None
         return 0.0, 0.0, self.turn_dir * a.turn_rate, f"TURNING {deg:.0f} deg, ahead {d:.2f} m", None
@@ -1585,7 +1601,7 @@ def main():
                     help="LiDAR obstacles: highest height above the LiDAR (his value)")
     ap.add_argument("--floor-mode", action="store_true",
                     help="measure LiDAR obstacles from the floor instead (finds the floor)")
-    ap.add_argument("--turn-room", type=float, default=0.45,
+    ap.add_argument("--turn-room", type=float, default=0.35,
                     help="room (m from body centre) needed to turn in place; 0.25 = just turn")
     ap.add_argument("--zmin", type=float, default=0.10)
     ap.add_argument("--zmax", type=float, default=1.00)
