@@ -27,6 +27,9 @@ Changed for safety:
   * LiDAR points are straightened with the LiDAR's own IMU (gravity) before
     his height band is applied: the LiDAR is tilted ~12 deg forward, so without
     this the floor ~2 m ahead counted as an obstacle (closer while bobbing)
+  * junctions: every 25 cm it looks 45-120 deg to each side (every 15 deg);
+    an opening at least 1.5 m deep that leads to new floor (while ahead is explored) is
+    taken
   * explores: remembers the floor it has walked (0.5 m squares, within 1 m) and every wall
     it has seen; every metre it finds the route to the nearest floor it has not
     walked yet (through gaps of 0.6 m or more) and steers toward it, turning
@@ -713,7 +716,7 @@ class Explorer:
     head for new places. It also draws the map of everything seen so far."""
 
     VCELL = 0.5
-    DIRS = (0, 45, 90, 135, 180, -135, -90, -45)
+    DIRS = tuple(range(-165, 181, 15))          # every 15 degrees
 
     def __init__(self):
         self.visited = {}         # (i, j) -> times seen there
@@ -751,13 +754,17 @@ class Explorer:
         for deg in self.DIRS:
             h = yaw + math.radians(deg)
             u, v = math.cos(h), math.sin(h)
-            free = 4.0
+            free = wide = 4.0
             if len(pw):
                 dx, dy = pw[:, 0] - cx, pw[:, 1] - cy
                 fwd, lat = u * dx + v * dy, -v * dx + u * dy
-                sel = fwd[(fwd > 0.05) & (np.abs(lat) < PATH_HALF)]
+                half = PATH_HALF if deg == 0 else ROBOT_HALF_WIDTH + 0.05
+                sel = fwd[(fwd > 0.05) & (np.abs(lat) < half)]
                 if len(sel) >= 3:
                     free = float(min(4.0, np.partition(sel, 2)[2]))
+                selw = fwd[(fwd > 0.05) & (np.abs(lat) < PATH_HALF)]     # as wide as its walking path
+                if len(selw) >= 3:
+                    wide = float(min(4.0, np.partition(selw, 2)[2]))
             # how much of the floor that way (up to 3 m, within free) is new
             n = new = 0
             for dist in np.arange(0.75, min(free, 3.0) + 1e-6, 0.25):
@@ -766,7 +773,7 @@ class Explorer:
                     n += 1
                     if (int(math.floor(px / self.VCELL)), int(math.floor(py / self.VCELL))) not in self.visited:
                         new += 1
-            rays.append([deg, free - LIDAR_AHEAD, (new / n) if n else 0.0])
+            rays.append([deg, free - LIDAR_AHEAD, (new / n) if n else 0.0, wide - LIDAR_AHEAD])
         now = time.time()
         if (self.hint_xy is None or math.hypot(cx - self.hint_xy[0], cy - self.hint_xy[1]) > 1.0
                 or now - self.hint_t > 5.0):
@@ -1147,6 +1154,8 @@ class Brain:
         self.turn_target = None          # degrees to turn toward new floor (exploring)
         self.uturn = False               # dead end: turn 180 and walk straight
         self.explore_from = None         # no exploring turn until 1 m walked from here
+        self.junc_xy = None              # where it last checked for side openings
+        self.junction_turn = False
         self.check_xy = None             # where it last looked for new floor
 
     def side_scores(self, m):
@@ -1225,7 +1234,15 @@ class Brain:
                 self.fwd_start = (m["x"], m["y"])
             if self.blocked >= 2:
                 self.prog_t = now
-                if m.get("tb", 0) >= 2:
+                tight = m.get("tb", 0) >= 2
+                cramped = m.get("sweep", 0) >= 2      # something where its corners would swing
+                walked = math.hypot(m["x"] - self.fwd_start[0], m["y"] - self.fwd_start[1])
+                if cramped and not tight and walked >= a.back + 0.05 and self.backups < 3:
+                    self.state, self.back_from, self.blocked = "BACKING", (m["x"], m["y"]), 0
+                    self.backups += 1
+                    say(f"OBSTACLE {d:.2f} m, cramped for turning: backing up {a.back:.2f} m first")
+                    return 0.0, 0.0, 0.0, "stopping", None
+                if tight:
                     # 1) one side tight, the other side clear: step sideways into the clear side
                     tl, tr = m.get("tb_l", 0), m.get("tb_r", 0)
                     rl, rr = m.get("room_l", 0), m.get("room_r", 0)
@@ -1259,6 +1276,28 @@ class Brain:
                 say(f"OBSTACLE {d:.2f} m ({src}, {side_word(side)}): turning "
                     f"{'left' if self.turn_dir > 0 else 'right'}")
                 return 0.0, 0.0, 0.0, "stopping", None
+            # junction: every 10 cm, if a side opening (60-120 deg, >= 1.5 m deep)
+            # leads to new floor and straight ahead is already explored, take it
+            if self.junc_xy is None or math.hypot(m["x"] - self.junc_xy[0], m["y"] - self.junc_xy[1]) > 0.10:
+                self.junc_xy = (m["x"], m["y"])
+                rays = {r_[0]: r_ for r_ in (m.get("rays") or [])}
+                ahead = rays.get(0)
+                walked_since = (math.hypot(m["x"] - self.explore_from[0], m["y"] - self.explore_from[1])
+                                if self.explore_from is not None else 9.0)
+                if ahead is not None and walked_since >= 0.5 and m.get("sweep", 0) < 2:
+                    # an opening: a strip the robot's width sees >= 2 m into new floor
+                    ops = [r_ for dg, r_ in rays.items() if 60 <= abs(dg) <= 120 and len(r_) > 3
+                           and r_[1] >= 2.0 and r_[2] >= 0.35
+                           and r_[2] > ahead[2] + 0.3]
+                    best = max(ops, key=lambda r_: (r_[1], -abs(abs(r_[0]) - 90))) if ops else None
+                    if best is not None:
+                        self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
+                        self.turn_dir = 1 if best[0] > 0 else -1
+                        self.turn_target = abs(best[0])
+                        self.junction_turn = True
+                        say(f"JUNCTION: opening {'left' if best[0] > 0 else 'right'} {abs(best[0]):.0f} deg "
+                            f"leads to new floor ({best[2] * 100:.0f}% new, ahead {ahead[2] * 100:.0f}%): taking it")
+                        return 0.0, 0.0, 0.0, "stopping", None
             # exploring: steer toward the nearest floor not walked yet; if it
             # is far to the side, turn on the spot to face it
             hint = m.get("hint")
@@ -1346,8 +1385,11 @@ class Brain:
                 hint = m.get("hint")
                 if deg > self.turn_target + 60:
                     self.turn_target = None       # that way did not work out
-                elif hint is not None and abs(wrap(hint - m["yaw"])) < math.radians(10):
+                elif hint is not None and abs(wrap(hint - m["yaw"])) < math.radians(10) \
+                        and not self.junction_turn:
                     need, room = 0.0, a.stop       # facing the new floor: go if 0.8 m is free
+                elif self.junction_turn:
+                    need, room = self.turn_target - 5, 0.5      # face the opening, go if 0.5 m free
                 else:
                     need = max(need, self.turn_target - 10)
             self.clear = self.clear + 1 if (deg >= need and ld > room) else 0
@@ -1355,6 +1397,7 @@ class Brain:
             self.state, self.fwd_start, self.backups = "FORWARD", None, 0
             self.turn_target, self.check_xy = None, (m["x"], m["y"])
             self.uturn, self.explore_from = False, (m["x"], m["y"])
+            self.junction_turn = False
             say(f"Clear ({d:.2f} m) after turning {deg:.0f} deg: walking")
             return 0.0, 0.0, 0.0, "clear", None
         return 0.0, 0.0, self.turn_dir * a.turn_rate, f"TURNING {deg:.0f} deg, ahead {d:.2f} m", None
