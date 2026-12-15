@@ -39,6 +39,10 @@ Changed for safety:
   * ignores only the robot's own outline (behind the LiDAR, 0.64 m wide, plus
     the first 0.6 m straight ahead) instead of everything within 0.6 m, so
     walls and furniture right beside the robot are seen
+  * plans a path: finds the walls' angle (houses have right-angle walls), lines
+    up with them, walks straight along one "house direction" down the middle
+    of corridors, and when blocked turns exactly 90 deg (or 180 deg) to the
+    more open direction; the plan (this leg + the next) is drawn in the live view
   * ignores its own network cable: a 0.35 m strip right behind the body is
     ignored (where the cable drops off), and something only counts in the
     memory once it stays in the same place in the room while the robot walks
@@ -185,6 +189,8 @@ def lidar_analyze(pts, a, rng, plane, keep=None):
     obst = p[(h > lo) & (h < hi) & ~own & (r > 0.15)]
     if keep is not None:
         keep["obst"] = obst[np.hypot(obst[:, 0], obst[:, 1]) < 2.5, :2]
+        far = obst[np.hypot(obst[:, 0], obst[:, 1]) < 4.5, :2]
+        keep["obst4"] = far[:: max(1, len(far) // 4000)]
         if "view" in keep:
             keep["all"], keep["band"] = p[:, :2], obst[:, :2]
     out = dict(l_ok=True, l_info=info, l_front=None, l_side=0, l_fit_t=plane["t"])
@@ -318,6 +324,105 @@ class ObstacleMemory:
         rx, ry = c * wx + s * wy, -s * wx + c * wy
         near = (np.hypot(rx, ry) - self.half_diag < TURN_RADIUS + margin) & (rx > -ROBOT_HALF_LENGTH)
         return int((near & (ry > 0)).sum()), int((near & (ry < 0)).sum())
+
+
+# ---------------------------------------------------------------- planning
+# Houses are built with walls at right angles. Each frame we find the angle
+# that lines the LiDAR's obstacle points up into straight lines best: that
+# gives 4 "house directions". The robot walks along one of them (parallel to
+# the walls) and, when blocked, turns exactly to another one.
+
+def wall_angle(xy):
+    """Angle (rad, 0..pi/2) of the walls in these points' frame, and a
+    confidence (>1.3 = clear walls). None if too few points."""
+    if xy is None or len(xy) < 150:
+        return None, 0.0
+    xy = np.asarray(xy, dtype=np.float32)[:: max(1, len(xy) // 3000)]
+    x, y = xy[:, 0], xy[:, 1]
+
+    def scores(th):
+        c, s = np.cos(th)[:, None], np.sin(th)[:, None]
+        tot = np.zeros(len(th))
+        for comp in (x[None] * c + y[None] * s, -x[None] * s + y[None] * c):
+            idx = np.clip(np.floor(comp / 0.05).astype(np.int64) + 200, 0, 399)
+            flat = idx + 400 * np.arange(len(th))[:, None]
+            cnt = np.bincount(flat.ravel(), minlength=400 * len(th)).reshape(len(th), 400)
+            tot += (cnt.astype(np.float64) ** 2).sum(axis=1)
+        return tot
+    th = np.radians(np.arange(0.0, 90.0, 1.0))
+    sc = scores(th)
+    k = int(np.argmax(sc))
+    th2 = th[k] + np.radians(np.arange(-1.0, 1.01, 0.1))
+    sc2 = scores(th2)
+    best = float(th2[int(np.argmax(sc2))]) % (math.pi / 2)
+    return best, float(sc2.max() / max(np.median(sc), 1.0))
+
+
+def free_along(pts_w, cx, cy, heading, cap=4.0):
+    """How far (m, measured like the stop distance: from where the LiDAR would
+    be) the robot's path is free if it faces `heading` at body centre cx, cy."""
+    if pts_w is None or len(pts_w) == 0:
+        return cap
+    c, s = math.cos(heading), math.sin(heading)
+    dx, dy = pts_w[:, 0] - cx, pts_w[:, 1] - cy
+    fwd, lat = c * dx + s * dy, -s * dx + c * dy
+    sel = fwd[(fwd > 0.05) & (np.abs(lat) < PATH_HALF)]
+    if len(sel) < 3:
+        return cap
+    return float(min(cap, np.partition(sel, 2)[2] - LIDAR_AHEAD))
+
+
+class Planner:
+    """Keeps the house directions and makes the plan shown in the live view."""
+
+    def __init__(self):
+        self.hz = None            # house angle as a unit vector of 4*angle
+        self.house = None         # world angle of the walls (mod 90 deg)
+        self.conf = 0.0
+
+    def update(self, obst_lidar, x, y, yaw, mem, target, stop):
+        th, conf = wall_angle(obst_lidar)
+        self.conf = conf
+        if th is not None and conf > 1.3:
+            z = complex(math.cos(4 * (yaw + th)), math.sin(4 * (yaw + th)))
+            self.hz = z if self.hz is None else 0.8 * self.hz + 0.2 * z
+            self.house = math.atan2(self.hz.imag, self.hz.real) / 4
+        # obstacle points in world coordinates: this frame + remembered squares
+        c, s = math.cos(yaw), math.sin(yaw)
+        pts = [np.c_[x + c * obst_lidar[:, 0] - s * obst_lidar[:, 1],
+                     y + s * obst_lidar[:, 0] + c * obst_lidar[:, 1]]] if len(obst_lidar) else []
+        if mem.cells:
+            k = np.array(list(mem.cells.keys()), dtype=np.float64)
+            pts.append((k + 0.5) * mem.cell)
+        pw = np.vstack(pts) if pts else np.zeros((0, 2))
+        cx, cy = x - LIDAR_AHEAD * c, y - LIDAR_AHEAD * s          # body centre
+        base = self.house if self.house is not None else yaw
+        axes = [base + kk * math.pi / 2 for kk in range(4)]
+        free4 = [[wrap(h), free_along(pw, cx, cy, h)] for h in axes]
+        if target is None:
+            target = min(axes, key=lambda h: abs(wrap(h - yaw)))
+        # room on each side of the body (from its centre line): to walk down the
+        # middle of a corridor, and keep off a single close wall
+        dl = free_along(pw, cx, cy, target + math.pi / 2) + LIDAR_AHEAD
+        dr = free_along(pw, cx, cy, target - math.pi / 2) + LIDAR_AHEAD
+        if dl < 1.5 and dr < 1.5:
+            centre = (dl - dr) / 2.0                   # + = move left
+        elif dl < 0.8:
+            centre = -(0.8 - dl)
+        elif dr < 0.8:
+            centre = 0.8 - dr
+        else:
+            centre = 0.0
+        f1 = free_along(pw, cx, cy, target)
+        l1 = max(0.0, f1 - stop)
+        plan = dict(h1=wrap(target), l1=l1, h2=None, l2=0.0)
+        if f1 < 4.0:                                   # ends at an obstacle: what next
+            ex, ey = cx + l1 * math.cos(target), cy + l1 * math.sin(target)
+            opts = [(free_along(pw, ex, ey, target + sg * math.pi / 2), sg) for sg in (1, -1)]
+            fb, sg = max(opts)
+            if fb > stop:
+                plan.update(h2=wrap(target + sg * math.pi / 2), l2=max(0.0, fb - stop))
+        return dict(house=self.house, house_conf=conf, free4=free4, plan=plan, centre=centre)
 
 
 # ---------------------------------------------------------------- camera (cam_check v2)
@@ -458,7 +563,24 @@ def view_info(st, a, use_cam):
                  and abs(wrap(yaw - cam_yaw)) < math.radians(10))
     inpath = [v is not None and abs(v * math.tan(an)) < PATH_HALF
               for v, an in zip(st["c_strips"], strip_angles())]
+    pl, yaw = st.get("plan"), st.get("yaw")
+    plan_txt, walls_txt = "--", "not found yet"
+    if st.get("house") is not None and yaw is not None:
+        rel = math.degrees(wrap(st["house"] - yaw))
+        rel = (rel + 45) % 90 - 45
+        walls_txt = f"robot is {rel:+.0f} deg off the walls (confidence {st.get('house_conf', 0):.1f})"
+    if pl and yaw is not None:
+        def turn_word(h, ref):
+            dd = math.degrees(wrap(h - ref))
+            return ("straight" if abs(dd) < 20 else "back" if abs(dd) > 135
+                    else "left" if dd > 0 else "right")
+        plan_txt = f"{turn_word(pl['h1'], yaw)} {pl['l1']:.1f} m"
+        if pl.get("h2") is not None:
+            plan_txt += f", then {turn_word(pl['h2'], pl['h1'])} {pl['l2']:.1f} m"
+        if st.get("brain_state"):
+            plan_txt += f" ({st['brain_state']})"
     return dict(t=now, action=act, merged=d, merged_src=src, merged_side=side_word(side),
+                plan_txt=plan_txt, walls_txt=walls_txt,
                 l_front=st["l_front"], l_side=side_word(st["l_side"]), l_mem=st["l_mem"],
                 l_info=st["l_info"], c_front=st["c_front"], c_side=side_word(st["c_side"]),
                 cam_age=now - st["cam_t"] if st["cam_t"] else None, cam_dir_ok=fresh_dir,
@@ -513,6 +635,41 @@ def view_svg(snap, a):
         out.append(f'<line x1="{X(PATH_HALF):.0f}" y1="{Y(dist):.0f}" x2="{X(-PATH_HALF):.0f}" '
                    f'y2="{Y(dist):.0f}" stroke="{col}" stroke-width="2"/>'
                    f'<text x="{X(-PATH_HALF) + 4:.0f}" y="{Y(dist) + 4:.0f}" fill="{col}">{lab} {dist:.1f} m</text>')
+    # house directions (thin purple) and the planned path (thick green)
+    plan, yaw = snap.get("plan"), snap.get("yaw")
+    if plan and yaw is not None:
+        cx0, cy0 = -LIDAR_AHEAD, 0.0                       # body centre
+
+        def to_px(px, py):
+            return f"{X(py):.0f},{Y(px):.0f}"
+        for h, fr in (snap.get("free4") or []):
+            r = wrap(h - yaw)
+            ln = min(fr + LIDAR_AHEAD, 4.0)
+            ex, ey = cx0 + ln * math.cos(r), cy0 + ln * math.sin(r)
+            out.append(f'<line x1="{X(cy0):.0f}" y1="{Y(cx0):.0f}" x2="{X(ey):.0f}" y2="{Y(ex):.0f}" '
+                       f'stroke="#9a5ad0" stroke-width="1.5" stroke-dasharray="2 4"/>'
+                       f'<text x="{X(ey) + 3:.0f}" y="{Y(ex) - 3:.0f}" fill="#9a5ad0">{fr:.1f}</text>')
+
+        def leg(x0, y0, rel, ln, dashed):
+            ux, uy = math.cos(rel), math.sin(rel)
+            x1, y1 = x0 + ln * ux, y0 + ln * uy
+            nx, ny = -uy * PATH_HALF, ux * PATH_HALF
+            band = " ".join(to_px(*q) for q in ((x0 + nx, y0 + ny), (x1 + nx, y1 + ny),
+                                                 (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)))
+            dash = ' stroke-dasharray="8 6"' if dashed else ""
+            ah = " ".join(to_px(*q) for q in ((x1 + 0.12 * ux, y1 + 0.12 * uy),
+                                              (x1 - 0.08 * ux + 0.4 * nx, y1 - 0.08 * uy + 0.4 * ny),
+                                              (x1 - 0.08 * ux - 0.4 * nx, y1 - 0.08 * uy - 0.4 * ny)))
+            return (f'<polygon points="{band}" fill="#20a040" fill-opacity="0.12"/>'
+                    f'<line x1="{X(y0):.0f}" y1="{Y(x0):.0f}" x2="{X(y1):.0f}" y2="{Y(x1):.0f}" '
+                    f'stroke="#108030" stroke-width="4"{dash}/>'
+                    f'<polygon points="{ah}" fill="#108030"/>', x1, y1)
+        r1 = wrap(plan["h1"] - yaw)
+        svg1, ex1, ey1 = leg(cx0, cy0, r1, max(plan["l1"], 0.05), False)
+        out.append(svg1)
+        if plan.get("h2") is not None:
+            svg2, _, _ = leg(ex1, ey1, wrap(plan["h2"] - yaw), max(plan["l2"], 0.05), True)
+            out.append(svg2)
     # camera strip readings (green; filled = inside the robot's path)
     info = snap.get("info", {})
     for v, an, inp in zip(info.get("c_strips", []), strip_angles(), info.get("c_inpath", [])):
@@ -546,7 +703,9 @@ h2{font-size:16px;margin:18px 0 6px}.big{font-size:22px;font-weight:bold}
   <span style="background:#e02020"></span>obstacle in the path<br>
   <span style="border:2px solid #3060d0"></span>remembered
   <span style="background:#20a040;border-radius:5px"></span>camera strip (filled = in path)
-  <span style="background:#4a7bd8"></span>robot, dashed circle = turn room</div></div>
+  <span style="background:#4a7bd8"></span>robot, dashed circle = turn room<br>
+  <span style="background:#108030"></span>planned path (dashed = next leg)
+  <span style="border-top:2px dotted #9a5ad0;height:0"></span>house directions, free m</div></div>
  <div><div class="cam" id="cam"><img id="camimg"></div>
   <table id="info"></table></div>
 </div>
@@ -561,6 +720,8 @@ function table(el,d){el.innerHTML=
    (d.cam_dir_ok?"":" (IGNORED: taken before a turn)")+"</td></tr>"+
  "<tr><td><b>merged</b></td><td>"+f(d.merged)+" m via "+d.merged_src+", obstacle side "+d.merged_side+"</td></tr>"+
  "<tr><td><b>decision</b></td><td>"+d.action+"</td></tr>"+
+ "<tr><td><b>plan</b></td><td>"+d.plan_txt+"</td></tr>"+
+ "<tr><td>walls</td><td>"+d.walls_txt+"</td></tr>"+
  "<tr><td>turn room</td><td>"+(d.tb>=2?"TOO CLOSE TO TURN":"ok")+" (near L "+d.near_l+", R "+d.near_r+")</td></tr>"+
  "<tr><td>LiDAR mode</td><td>"+d.l_info+", LiDAR tilt "+(d.tilt===null||d.tilt===undefined?"UNKNOWN (no IMU data: not straightened)":f(d.tilt)+" deg, straightened")+"</td></tr>"}
 function strips(el,d){el.querySelectorAll(".strip").forEach(e=>e.remove());
@@ -702,7 +863,13 @@ def run_sensor(a):
     plane = {"coef": None, "t": 0.0, "src": None}
     fstate = {"checked": 0.0, "since": None, "saved": load_floor(), "saved_t": 0.0}
     mem = ObstacleMemory()
+    planner = Planner()
+    back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)   # the walking process's plan
+    back.bind(("127.0.0.1", a.port + 1))
+    back.setblocking(False)
+    brain_said = {"target": None}
     st = dict(x=None, y=None, yaw=None, pose_t=0.0, lidar_t=0.0, seq=0, l_mem=False, tb=0, l_fit_t=0.0,
+              house=None, house_conf=0.0, free4=None, plan=None, centre=0.0, brain_state="",
               near_l=0, near_r=0, tb_l=0, tb_r=0, room_l=0, room_r=0,
               l_ok=False, l_info="", l_front=None, l_side=0, l_open_l=None,
               l_open_r=None, cam_t=0.0, cam_n=0, cam_yaw=None, c_front=None, c_side=0,
@@ -771,12 +938,22 @@ def run_sensor(a):
             res["near_l"], res["near_r"] = mem.side_near(st["x"], st["y"], st["yaw"])
             res["tb_l"], res["tb_r"] = mem.turn_blocked_sides(st["x"], st["y"], st["yaw"])
             res["room_l"], res["room_r"] = mem.turn_blocked_sides(st["x"], st["y"], st["yaw"], 0.25)
+            while True:
+                try:
+                    brain_said.update(json.loads(back.recvfrom(4096)[0]))
+                except (BlockingIOError, ValueError):
+                    break
+            tgt = brain_said.get("target") if now - brain_said.get("t", 0) < 1.0 else None
+            res.update(planner.update(keep.get("obst4", np.zeros((0, 2))), st["x"], st["y"],
+                                      st["yaw"], mem, tgt, a.stop))
+            res["brain_state"] = brain_said.get("state", "") if tgt is not None else ""
         st.update(res)
         st["lidar_t"] = now
         st["seq"] += 1
         if view is not None:
             try:
-                view.update(dict(info=view_info(st, a, use_cam), all=keep.get("all"),
+                view.update(dict(info=view_info(st, a, use_cam), plan=st.get("plan"),
+                                 yaw=st["yaw"], free4=st.get("free4"), all=keep.get("all"),
                                  band=keep.get("band"), path=keep.get("path"),
                                  mem=robot_frame_cells(mem, st["x"], st["y"], st["yaw"])))
             except Exception as e:  # noqa  (the view must never stop the robot)
@@ -822,12 +999,20 @@ class Link:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", port))
         self.sock.setblocking(False)
+        self.port = port
         self.last = None
+
+    def tell(self, msg):
+        try:
+            msg["t"] = time.time()
+            self.sock.sendto(json.dumps(msg).encode(), ("127.0.0.1", self.port + 1))
+        except OSError:
+            pass
 
     def get(self):
         while True:
             try:
-                data, _ = self.sock.recvfrom(8192)
+                data, _ = self.sock.recvfrom(16384)
             except BlockingIOError:
                 return self.last
             self.last = json.loads(data)
@@ -878,7 +1063,10 @@ def side_word(s):
 
 # ---------------------------------------------------------------- decisions
 class Brain:
-    """His FORWARD / TURNING state machine, measured with the LiDAR heading."""
+    """FORWARD / TURNING state machine (from the previous owner's code), now
+    along the house directions: it lines up with the walls first, walks
+    straight along one house direction (steering gently to stay parallel),
+    and when blocked turns exactly to the planned next direction."""
 
     def __init__(self, a):
         self.a = a
@@ -897,6 +1085,58 @@ class Brain:
         self.side_from = None            # sidestep: start (x, y, yaw) and direction
         self.bad_since = None            # when sensor data first went missing
         self.side_dir = 0
+        self.target = None               # world heading it walks / turns to
+        self.turn_sign = 1
+        self.t0 = time.time()
+        self.fallback_house = None
+        self.blocked_dirs = []           # (heading, time): recently blocked directions
+
+    def axes(self, m):
+        """The 4 house directions with how free each is: [(heading, free m)]."""
+        if m.get("free4") and m.get("house") is not None:
+            return [(h, f) for h, f in m["free4"]]
+        if self.fallback_house is None:
+            self.fallback_house = m["yaw"]
+        return [(wrap(self.fallback_house + k * math.pi / 2), 4.0) for k in range(4)]
+
+    def nearest_axis(self, m, h):
+        return min((ax for ax, _ in self.axes(m)), key=lambda ax: abs(wrap(ax - h)))
+
+    def choose_axis(self, m, side):
+        """Left or right of the current direction (more open one), else back."""
+        now = time.time()
+        self.blocked_dirs = [(h, t) for h, t in self.blocked_dirs if now - t < 10.0]
+        ax = self.axes(m)
+        cur = min(range(4), key=lambda k: abs(wrap(ax[k][0] - self.target)))
+
+        def free(k):
+            h, fr = ax[k % 4]
+            if any(abs(wrap(h - bh)) < math.radians(20) for bh, _ in self.blocked_dirs):
+                return 0.0
+            return fr
+        left, right, back = (cur + 1) % 4, (cur - 1) % 4, (cur + 2) % 4
+        fl, fr_ = free(left), free(right)
+        if side == 1:                 # obstacle on the left: lean right
+            fl -= 0.2
+        elif side == -1:
+            fr_ -= 0.2
+        if max(fl, fr_) > self.a.slow:
+            return (ax[left][0], 1) if fl >= fr_ else (ax[right][0], -1)
+        if free(back) > self.a.slow:
+            ol = m["l_open_l"] if m["l_open_l"] is not None else 9.0
+            orr = m["l_open_r"] if m["l_open_r"] is not None else 9.0
+            return ax[back][0], (1 if ol >= orr else -1)
+        best = max((left, 1), (right, -1), (back, 1), key=lambda kv: free(kv[0]))
+        if free(best[0]) > self.a.stop + 0.1:
+            return ax[best[0]][0], best[1]
+        return None, 0
+
+    def start_turn(self, m, heading, sign, why):
+        self.state, self.target, self.turn_sign = "TURNING", heading, sign
+        self.turned, self.prev_yaw = 0.0, m["yaw"]
+        self.blocked = 0
+        say(f"{why}: turning {'left' if sign > 0 else 'right'} "
+            f"{abs(math.degrees(wrap(heading - m['yaw']))):.0f} deg to line up with the walls")
 
     def choose_dir(self, m, side):
         if side != 0:
@@ -931,6 +1171,17 @@ class Brain:
         new_frame = m["seq"] != self.last_seq
         self.last_seq = m["seq"]
 
+        if self.target is None:
+            if m.get("house") is None and now - self.t0 < 3.0:
+                return 0.0, 0.0, 0.0, "finding the walls' direction", None
+            self.target = self.nearest_axis(m, m["yaw"])
+            err = wrap(self.target - m["yaw"])
+            if abs(err) > math.radians(4):
+                self.start_turn(m, self.target, 1 if err > 0 else -1, "Start")
+                return 0.0, 0.0, 0.0, "lining up", None
+        if self.state != "TURNING":
+            self.target = self.nearest_axis(m, self.target)     # follows the refined wall angle
+
         if self.state == "FORWARD":
             if new_frame:
                 self.blocked = self.blocked + 1 if d < a.stop else 0
@@ -960,11 +1211,12 @@ class Brain:
                     return 0.0, 0.0, 0.0, "", (f"STOPPED: obstacle {d:.2f} m ahead and something within "
                                                f"{TURN_RADIUS:.2f} m of the body on both sides, too tight "
                                                f"to turn safely")
-                self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
-                self.turn_dir = self.choose_dir(m, side)
-                self.blocked = 0
-                say(f"OBSTACLE {d:.2f} m ({src}, {side_word(side)}): turning "
-                    f"{'left' if self.turn_dir > 0 else 'right'}")
+                self.blocked_dirs.append((self.target, now))
+                heading, sign = self.choose_axis(m, side)
+                if heading is None:
+                    return 0.0, 0.0, 0.0, "", (f"STOPPED: obstacle {d:.2f} m ahead and no open house "
+                                               f"direction left, right or back (boxed in)")
+                self.start_turn(m, heading, sign, f"OBSTACLE {d:.2f} m ({src}, {side_word(side)})")
                 return 0.0, 0.0, 0.0, "stopping", None
             # stuck check: walking but not moving
             if self.prog_xy is None or math.hypot(m["x"] - self.prog_xy[0],
@@ -973,14 +1225,17 @@ class Brain:
             elif now - self.prog_t > 10.0:
                 return 0.0, 0.0, 0.0, "", "STOPPED: not moving forward for 10 s (stuck?)"
             v = a.speed if d > a.slow else a.slow_speed
-            # keep turning room: veer gently away from something close on one side
-            nl, nr = m.get("near_l", 0), m.get("near_r", 0)
-            wz, veer = 0.0, ""
-            if nl >= 2 and nr < 2:
-                wz, veer = -a.veer, ", veering right"
-            elif nr >= 2 and nl < 2:
-                wz, veer = a.veer, ", veering left"
-            return v, 0.0, wz, f"{'FORWARD' if d > a.slow else 'SLOW'} {d:.2f} m ({src}){veer}", None
+            # stay parallel to the walls: steer gently toward the house direction
+            err = wrap(self.target - m["yaw"])
+            if abs(err) > math.radians(25):
+                self.start_turn(m, self.target, 1 if err > 0 else -1, "Off course")
+                return 0.0, 0.0, 0.0, "stopping", None
+            # ...and drift toward the middle of a corridor (a few degrees at most)
+            c_off = m.get("centre") or 0.0
+            aim = wrap(self.target + max(-0.15, min(0.15, 0.6 * c_off)) - m["yaw"])
+            wz = max(-a.veer, min(a.veer, 0.8 * aim))
+            return v, 0.0, wz, (f"{'FORWARD' if d > a.slow else 'SLOW'} {d:.2f} m ({src}), "
+                                f"heading error {math.degrees(err):+.0f} deg"), None
 
         if self.state == "SIDESTEP":
             x0, y0, yaw0 = self.side_from
@@ -1013,26 +1268,25 @@ class Brain:
                 return 0.0, 0.0, 0.0, "", "STOPPED: could not back up"
             return -a.back_speed, 0.0, 0.0, f"BACKING {gone:.2f} of {a.back:.2f} m", None
 
-        # TURNING
+        # TURNING: exactly to the target house direction
         self.turned += wrap(m["yaw"] - self.prev_yaw)
         self.prev_yaw = m["yaw"]
         self.prog_xy, self.prog_t = None, now
         deg = abs(math.degrees(self.turned))
         if m.get("tb", 0) >= 2:
             return 0.0, 0.0, 0.0, "", (f"STOPPED: something came within {TURN_RADIUS:.2f} m of the "
-                                  f"body while turning, too tight to keep turning")
-        if deg >= 360:
-            return 0.0, 0.0, 0.0, "", "STOPPED: turned a full circle and still blocked (boxed in)"
-        if new_frame:
-            # "clear" is judged by the LiDAR alone while turning: it sees the new
-            # direction at once, the camera lags up to 2 s and made it over-turn
-            ld = m["l_front"] if m["l_front"] is not None else 9.0
-            self.clear = self.clear + 1 if (deg >= a.min_turn and ld > a.slow) else 0
-        if self.clear >= a.clear_frames:
-            self.state, self.fwd_start, self.backups = "FORWARD", None, 0
-            say(f"Clear ({d:.2f} m) after turning {deg:.0f} deg: walking")
-            return 0.0, 0.0, 0.0, "clear", None
-        return 0.0, 0.0, self.turn_dir * a.turn_rate, f"TURNING {deg:.0f} deg, ahead {d:.2f} m", None
+                                       f"body while turning, too tight to keep turning")
+        if deg >= 400:
+            return 0.0, 0.0, 0.0, "", "STOPPED: turned more than a full circle (heading not reached)"
+        err = wrap(self.target - m["yaw"])
+        overshot = (err * self.turn_sign < 0) and abs(err) < math.radians(30)
+        if abs(err) < math.radians(a.align_tol) or overshot:
+            self.state, self.fwd_start, self.backups, self.blocked = "FORWARD", None, 0, 0
+            say(f"Lined up (off by {math.degrees(err):+.0f} deg) after turning {deg:.0f} deg: walking")
+            return 0.0, 0.0, 0.0, "lined up", None
+        rate = a.turn_rate if abs(err) > math.radians(15) else min(a.turn_rate, 0.08)
+        return 0.0, 0.0, self.turn_sign * rate, (f"TURNING {deg:.0f} deg, "
+                                                f"{abs(math.degrees(err)):.0f} deg to go"), None
 
 
 # ---------------------------------------------------------------- check
@@ -1206,6 +1460,8 @@ def wander_loop(a, link, send, hold, use_cam, node=None, rclpy=None):
             m = link.get()
             prev = brain.state
             vx, vy, wz, status, end = brain.step(m, use_cam)
+            if hasattr(link, "tell") and brain.target is not None:
+                link.tell({"target": brain.target, "state": brain.state})
             if end:
                 reason = end
                 break
@@ -1261,7 +1517,8 @@ def main():
     ap.add_argument("--slow", type=float, default=1.2,
                     help="slow below this; also 'clear' after a turn means beyond this")
     ap.add_argument("--min-turn", type=float, default=20.0, help="degrees")
-    ap.add_argument("--veer", type=float, default=0.10, help="rad/s, to keep turning room")
+    ap.add_argument("--veer", type=float, default=0.10,
+                    help="rad/s, most it steers while walking to stay parallel to the walls")
     ap.add_argument("--back", type=float, default=0.30, help="m to back up when too tight to turn")
     ap.add_argument("--back-speed", type=float, default=0.08)
     ap.add_argument("--grace", type=float, default=2.0,
@@ -1269,6 +1526,8 @@ def main():
     ap.add_argument("--side-speed", type=float, default=0.06, help="m/s when side-stepping")
     ap.add_argument("--side-max", type=float, default=0.35, help="most it side-steps (m)")
     ap.add_argument("--clear-frames", type=int, default=2)
+    ap.add_argument("--align-tol", type=float, default=3.0,
+                    help="degrees: a turn ends this close to the house direction")
     ap.add_argument("--xmin", type=float, default=0.60)
     ap.add_argument("--band-lo", type=float, default=0.05,
                     help="LiDAR obstacles: lowest height ABOVE THE LIDAR (his value)")
