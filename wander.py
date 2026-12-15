@@ -27,6 +27,11 @@ Changed for safety:
   * LiDAR points are straightened with the LiDAR's own IMU (gravity) before
     his height band is applied: the LiDAR is tilted ~12 deg forward, so without
     this the floor ~2 m ahead counted as an obstacle (closer while bobbing)
+  * explores: remembers the floor it has walked (0.5 m squares, within 1 m) and every wall
+    it has seen; every metre it finds the route to the nearest floor it has not
+    walked yet (through gaps of 0.6 m or more) and steers toward it, turning
+    toward it when blocked. It draws a map of the whole run in the live view
+    (and saves it to ~/wander_map.png on the robot)
   * no averaging of camera and LiDAR: the LiDAR decides, the camera only stops
     the robot for something in the path closer than 0.8 m that the LiDAR
     does not see (low things below his band)
@@ -39,15 +44,6 @@ Changed for safety:
   * ignores only the robot's own outline (behind the LiDAR, 0.64 m wide, plus
     the first 0.6 m straight ahead) instead of everything within 0.6 m, so
     walls and furniture right beside the robot are seen
-  * plans its whole path: an 8 x 8 m map around the robot (LiDAR, memory,
-    close camera hits); the cheapest route keeps at least 0.36 m (body
-    centre) from everything and prefers 0.8 m, so it goes through the middle
-    of gaps and rounds corners in curves. It heads along the walls' direction
-    (houses have right-angle walls) and switches early to the more open side
-    when that runs out. It walks and turns at the same time (pure pursuit),
-    turning on the spot only for U-turns. It leaves the plan only for
-    something sudden right in front (camera, or LiDAR < 0.4 m): it stops,
-    puts it on the map and re-plans round it. The live view draws the plan.
   * ignores its own network cable: a 0.35 m strip right behind the body is
     ignored (where the cable drops off), and something only counts in the
     memory once it stays in the same place in the room while the robot walks
@@ -82,7 +78,7 @@ LIDAR_AHEAD = 0.30                # LiDAR is 0.30 m ahead of the body centre (re
 # Room needed around the body centre to turn in place. The body's corners
 # really sweep ~0.49 m; the default 0.25 m (set with --turn-room) means it
 # practically always just turns, like the previous owner's code.
-TURN_RADIUS = 0.25
+TURN_RADIUS = 0.45
 # Self-mask: where the robot's own body can show up, in LiDAR coordinates.
 # Body is behind the LiDAR (centre 0.30 m back, 0.43 m half-length) and 0.47 m
 # wide; ahead of the LiDAR we keep ignoring the first --xmin metres as before.
@@ -203,8 +199,6 @@ def lidar_analyze(pts, a, rng, plane, keep=None):
     if keep is not None and "view" in keep:
         keep["path"] = path[:, :2]
     out["l_front"] = nth(path[:, 0])
-    body = obst[(obst[:, 0] > 0) & (obst[:, 0] < 2.0) & (np.abs(obst[:, 1]) < ROBOT_HALF_WIDTH + 0.03)]
-    out["l_front_body"] = nth(body[:, 0])            # right in front of the body only
     if out["l_front"] is not None:
         close = path[path[:, 0] < out["l_front"] + 0.3]
         my = float(np.mean(close[:, 1]))
@@ -331,246 +325,6 @@ class ObstacleMemory:
         rx, ry = c * wx + s * wy, -s * wx + c * wy
         near = (np.hypot(rx, ry) - self.half_diag < TURN_RADIUS + margin) & (rx > -ROBOT_HALF_LENGTH)
         return int((near & (ry > 0)).sum()), int((near & (ry < 0)).sum())
-
-
-# ---------------------------------------------------------------- planning
-# Houses are built with walls at right angles. Each frame we find the angle
-# that lines the LiDAR's obstacle points up into straight lines best: that
-# gives 4 "house directions". The robot walks along one of them (parallel to
-# the walls) and, when blocked, turns exactly to another one.
-
-def wall_angle(xy):
-    """Angle (rad, 0..pi/2) of the walls in these points' frame, and a
-    confidence (>1.3 = clear walls). None if too few points."""
-    if xy is None or len(xy) < 150:
-        return None, 0.0
-    xy = np.asarray(xy, dtype=np.float32)[:: max(1, len(xy) // 3000)]
-    x, y = xy[:, 0], xy[:, 1]
-
-    def scores(th):
-        c, s = np.cos(th)[:, None], np.sin(th)[:, None]
-        tot = np.zeros(len(th))
-        for comp in (x[None] * c + y[None] * s, -x[None] * s + y[None] * c):
-            idx = np.clip(np.floor(comp / 0.05).astype(np.int64) + 200, 0, 399)
-            flat = idx + 400 * np.arange(len(th))[:, None]
-            cnt = np.bincount(flat.ravel(), minlength=400 * len(th)).reshape(len(th), 400)
-            tot += (cnt.astype(np.float64) ** 2).sum(axis=1)
-        return tot
-    th = np.radians(np.arange(0.0, 90.0, 1.0))
-    sc = scores(th)
-    k = int(np.argmax(sc))
-    th2 = th[k] + np.radians(np.arange(-1.0, 1.01, 0.1))
-    sc2 = scores(th2)
-    best = float(th2[int(np.argmax(sc2))]) % (math.pi / 2)
-    return best, float(sc2.max() / max(np.median(sc), 1.0))
-
-
-def free_along(pts_w, cx, cy, heading, cap=4.0):
-    """How far (m, measured like the stop distance: from where the LiDAR would
-    be) the robot's path is free if it faces `heading` at body centre cx, cy."""
-    if pts_w is None or len(pts_w) == 0:
-        return cap
-    c, s = math.cos(heading), math.sin(heading)
-    dx, dy = pts_w[:, 0] - cx, pts_w[:, 1] - cy
-    fwd, lat = c * dx + s * dy, -s * dx + c * dy
-    sel = fwd[(fwd > 0.05) & (np.abs(lat) < PATH_HALF)]
-    if len(sel) < 3:
-        return cap
-    return float(min(cap, np.partition(sel, 2)[2] - LIDAR_AHEAD))
-
-
-class Planner:
-    """Plans a smooth path a few metres ahead and keeps the house directions.
-
-    Every ~0.3 s it puts everything known (this LiDAR frame, the remembered
-    squares, close camera hits) on an 8 x 8 m map of 10 cm squares around the
-    robot, works out how far each square is from the nearest obstacle, and
-    finds the cheapest route: short, never closer than HARD to anything
-    (body centre), and with extra cost for coming closer than SOFT. That makes
-    the route go through the middle of narrow gaps, keep a steady distance
-    from walls in open space, and round corners in a curve.
-
-    Where to: along the current house direction (parallel to the walls). When
-    that runs out (less than KEEP_GOING = 1.3 m reachable), it switches early to the
-    more open of left/right, else back, so the route curves into the new
-    direction instead of stopping at the wall."""
-
-    RES, HALF = 0.10, 40            # 10 cm squares, 8 m x 8 m
-    HARD, SOFT, WEIGHT = 0.27, 0.50, 2.0       # fits gaps of ~0.6 m (robot is 0.47 m wide)
-    REACH, KEEP_GOING = 4.0, 1.0
-    PLAN_LEN = 2.0                  # m of path kept and drawn (looks further to choose)
-
-    def __init__(self):
-        self.hz = None            # house angle as a unit vector of 4*angle
-        self.house = None         # world angle of the walls (mod 90 deg)
-        self.conf = 0.0
-        self.dirn = None          # world heading it is heading along
-        self.lock, self.lock_why = None, ""   # a decision held until it has walked a bit
-        self.cam = []             # (x, y, time) close camera hits, world
-        self.last_t = -1e9
-        self.out = None
-        N = 2 * self.HALF
-        g = (np.arange(N) + 0.5) * self.RES
-        self.gx, self.gy = np.meshgrid(g, g, indexing="ij")
-        self.nbr = [(di, dj, math.hypot(di, dj) * self.RES)
-                    for di in (-1, 0, 1) for dj in (-1, 0, 1) if di or dj]
-
-    def add_camera(self, pts_w, now):
-        self.cam = [c for c in self.cam if now - c[2] < 15.0] + [(px, py, now) for px, py in pts_w]
-
-    def update(self, obst_lidar, x, y, yaw, mem, stop, now=None, force=False):
-        now = time.time() if now is None else now
-        th, conf = wall_angle(obst_lidar)
-        self.conf = conf
-        if th is not None and conf > 1.3:
-            z = complex(math.cos(4 * (yaw + th)), math.sin(4 * (yaw + th)))
-            self.hz = z if self.hz is None else 0.8 * self.hz + 0.2 * z
-            self.house = math.atan2(self.hz.imag, self.hz.real) / 4
-        if not force and self.out is not None:
-            self.out.update(house=self.house, house_conf=conf)
-            return self.out                     # the plan stays until it is asked for again
-        self.last_t = now
-        c, s = math.cos(yaw), math.sin(yaw)
-        pts = [np.c_[x + c * obst_lidar[:, 0] - s * obst_lidar[:, 1],
-                     y + s * obst_lidar[:, 0] + c * obst_lidar[:, 1]]] if len(obst_lidar) else []
-        if mem.cells:
-            k = np.array(list(mem.cells.keys()), dtype=np.float64)
-            pts.append((k + 0.5) * mem.cell)
-        cam = [(px, py) for px, py, t in self.cam if now - t < 15.0]
-        if cam:
-            pts.append(np.array(cam))
-        pw = np.vstack(pts) if pts else np.zeros((0, 2))
-        cx, cy = x - LIDAR_AHEAD * c, y - LIDAR_AHEAD * s          # body centre
-        base = self.house if self.house is not None else yaw
-        axes = [wrap(base + kk * math.pi / 2) for kk in range(4)]
-        if self.dirn is None:
-            self.dirn = min(axes, key=lambda h: abs(wrap(h - yaw)))
-        else:
-            self.dirn = min(axes, key=lambda h: abs(wrap(h - self.dirn)))
-
-        # --- map: distance from every square to the nearest obstacle
-        N, R = 2 * self.HALF, self.RES
-        ox, oy = cx - self.HALF * R, cy - self.HALF * R
-        ij = np.floor((pw - [ox, oy]) / R).astype(np.int64)
-        ok = (ij[:, 0] >= 0) & (ij[:, 0] < N) & (ij[:, 1] >= 0) & (ij[:, 1] < N)
-        occ = np.unique(ij[ok], axis=0)
-        D = np.full((N, N), 3.0)
-        if len(occ):
-            oc = (occ + 0.5) * R
-            flatx, flaty = self.gx.ravel(), self.gy.ravel()
-            best = np.full(flatx.shape, 9.0)
-            for k0 in range(0, len(oc), 256):
-                blk = oc[k0:k0 + 256]
-                d2 = (flatx[:, None] - blk[None, :, 0]) ** 2 + (flaty[:, None] - blk[None, :, 1]) ** 2
-                best = np.minimum(best, d2.min(axis=1))
-            D = np.minimum(np.sqrt(best), 3.0).reshape(N, N)
-        si = sj = self.HALF                                       # start square
-        free = D > self.HARD
-        own = (self.gx - (si + 0.5) * R) ** 2 + (self.gy - (sj + 0.5) * R) ** 2 < 0.35 ** 2
-        free |= own                     # the robot may start close to something
-        mult = 1.0 + self.WEIGHT * np.clip((self.SOFT - D) / self.SOFT, 0, 1) ** 2
-
-        # --- cheapest routes from the robot to every square (Dijkstra)
-        import heapq
-        cost = np.full((N, N), np.inf)
-        par = np.full((N, N), -1, dtype=np.int64)
-        cost[si, sj] = 0.0
-        heap = [(0.0, si, sj)]
-        lim = self.REACH * 2.2
-        while heap:
-            cst, i0, j0 = heapq.heappop(heap)
-            if cst > cost[i0, j0] or cst > lim:
-                continue
-            for di, dj, ln in self.nbr:
-                i1, j1 = i0 + di, j0 + dj
-                if 0 <= i1 < N and 0 <= j1 < N and free[i1, j1]:
-                    nc = cst + ln * mult[i1, j1]
-                    if nc < cost[i1, j1]:
-                        cost[i1, j1] = nc
-                        par[i1, j1] = i0 * N + j0
-                        heapq.heappush(heap, (nc, i1, j1))
-
-        # --- how far each house direction reaches, and where to go
-        rx, ry = self.gx - (si + 0.5) * R, self.gy - (sj + 0.5) * R
-        rr = np.hypot(rx, ry)
-        # reachable without a big detour (route at most ~1.5x the straight line; a corner is ~1.4x)
-        reach_ok = np.isfinite(cost) & (rr < self.REACH) & (cost <= 1.5 * rr + 0.6)
-
-        cu, cv = math.cos(self.dirn), math.sin(self.dirn)
-        not_behind = (rx * cu + ry * cv) > -0.3        # sides: no openings behind the robot
-
-        def reach(h):
-            u, v = math.cos(h), math.sin(h)
-            p, q = rx * u + ry * v, -rx * v + ry * u
-            sel = reach_ok & (p > 0) & (np.abs(q) < p * 0.7 + 0.5)
-            if abs(wrap(h - self.dirn)) > math.radians(45) and abs(wrap(h - self.dirn)) < math.radians(135):
-                sel &= not_behind
-            if not sel.any():
-                return 0.0, None
-            pp = np.where(sel, p - 0.2 * np.abs(q), -9)            # far along, near the line
-            k = int(np.argmax(pp))
-            return float(p.ravel()[k]), k
-        rch = {h: reach(h) for h in axes}
-        cur = self.dirn
-        # simple: keep going if there is room, else the most open other way
-        if rch[cur][0] >= self.KEEP_GOING:
-            choice, why = cur, ""
-        else:
-            choice = max((h for h in axes if abs(wrap(h - cur)) > 0.3), key=lambda h: rch[h][0])
-            dd = math.degrees(wrap(choice - cur))
-            why = "turning " + ("back" if abs(dd) > 135 else "left" if dd > 0 else "right")
-            if rch[choice][0] <= stop:
-                choice = None
-        free4 = [[h, rch[h][0]] for h in axes]
-        if choice is None:
-            self.out = dict(house=self.house, house_conf=conf, free4=free4, plan=None,
-                            plan_why="no reachable direction (boxed in)")
-            return self.out
-        self.dirn = choice
-        k = rch[choice][1]
-        # --- route back from the goal, then smoothed
-        cells = []
-        while k >= 0:
-            cells.append(divmod(k, N))
-            k = int(par.ravel()[k])
-        cells.reverse()
-        raw = [(ox + (i0 + 0.5) * R, oy + (j0 + 0.5) * R) for i0, j0 in cells]
-        raw[0] = (cx, cy)
-        pts_ = raw[::2] + ([raw[-1]] if len(raw) % 2 == 0 else [])
-        for _ in range(3):                                            # Chaikin smoothing
-            if len(pts_) < 3:
-                break
-            sm = [pts_[0]]
-            for (ax_, ay_), (bx_, by_) in zip(pts_[:-1], pts_[1:]):
-                sm += [(0.75 * ax_ + 0.25 * bx_, 0.75 * ay_ + 0.25 * by_),
-                       (0.25 * ax_ + 0.75 * bx_, 0.25 * ay_ + 0.75 * by_)]
-            sm.append(pts_[-1])
-            okp = True
-            for px, py in sm[1:]:
-                gi, gj = int((px - ox) / R), int((py - oy) / R)
-                if 0 <= gi < N and 0 <= gj < N and not free[gi, gj]:
-                    okp = False
-                    break
-            if not okp:
-                break
-            pts_ = sm
-        # keep only the next PLAN_LEN metres: it is re-planned 3 times a second
-        path, length = [[float(pts_[0][0]), float(pts_[0][1])]], 0.0
-        for (ax_, ay_), (bx_, by_) in zip(pts_[:-1], pts_[1:]):
-            ds = math.hypot(bx_ - ax_, by_ - ay_)
-            if length + ds >= self.PLAN_LEN:
-                t = (self.PLAN_LEN - length) / ds if ds > 0 else 0.0
-                path.append([float(ax_ + t * (bx_ - ax_)), float(ay_ + t * (by_ - ay_))])
-                length = self.PLAN_LEN
-                break
-            path.append([float(bx_), float(by_)])
-            length += ds
-        self.plan_id = getattr(self, "plan_id", 0) + 1
-        self.out = dict(house=self.house, house_conf=conf, free4=free4,
-                        plan=dict(h1=choice, l1=length, h2=None, l2=0.0, path=path, why=why,
-                                  id=self.plan_id),
-                        plan_why=why)
-        return self.out
 
 
 # ---------------------------------------------------------------- camera (cam_check v2)
@@ -711,31 +465,13 @@ def view_info(st, a, use_cam):
                  and abs(wrap(yaw - cam_yaw)) < math.radians(10))
     inpath = [v is not None and abs(v * math.tan(an)) < PATH_HALF
               for v, an in zip(st["c_strips"], strip_angles())]
-    pl, yaw = st.get("plan"), st.get("yaw")
-    plan_txt, walls_txt = "--", "not found yet"
-    if st.get("house") is not None and yaw is not None:
-        rel = math.degrees(wrap(st["house"] - yaw))
-        rel = (rel + 45) % 90 - 45
-        walls_txt = f"robot is {rel:+.0f} deg off the walls (confidence {st.get('house_conf', 0):.1f})"
-    if pl and yaw is not None:
-        def turn_word(h, ref):
-            dd = math.degrees(wrap(h - ref))
-            return ("straight" if abs(dd) < 20 else "back" if abs(dd) > 135
-                    else "left" if dd > 0 else "right")
-        plan_txt = f"{turn_word(pl['h1'], yaw)} {pl['l1']:.1f} m"
-        if pl.get("h2") is not None:
-            plan_txt += f", then {turn_word(pl['h2'], pl['h1'])} {pl['l2']:.1f} m"
-        if pl.get("why"):
-            plan_txt += f" [{pl['why']}]"
-        if st.get("brain_state"):
-            plan_txt += f" ({st['brain_state']})"
     return dict(t=now, action=act, merged=d, merged_src=src, merged_side=side_word(side),
-                plan_txt=plan_txt, walls_txt=walls_txt,
                 l_front=st["l_front"], l_side=side_word(st["l_side"]), l_mem=st["l_mem"],
                 l_info=st["l_info"], c_front=st["c_front"], c_side=side_word(st["c_side"]),
                 cam_age=now - st["cam_t"] if st["cam_t"] else None, cam_dir_ok=fresh_dir,
                 c_strips=st["c_strips"], c_inpath=inpath,
                 tb=st["tb"], near_l=st["near_l"], near_r=st["near_r"], tilt=st.get("tilt"),
+                visited=st.get("n_visited", 0),
                 stop=a.stop, slow=a.slow)
 
 
@@ -785,61 +521,6 @@ def view_svg(snap, a):
         out.append(f'<line x1="{X(PATH_HALF):.0f}" y1="{Y(dist):.0f}" x2="{X(-PATH_HALF):.0f}" '
                    f'y2="{Y(dist):.0f}" stroke="{col}" stroke-width="2"/>'
                    f'<text x="{X(-PATH_HALF) + 4:.0f}" y="{Y(dist) + 4:.0f}" fill="{col}">{lab} {dist:.1f} m</text>')
-    # house directions (thin purple) and the planned path (thick green)
-    plan, yaw = snap.get("plan"), snap.get("yaw")
-    if plan and yaw is not None:
-        cx0, cy0 = -LIDAR_AHEAD, 0.0                       # body centre
-
-        def to_px(px, py):
-            return f"{X(py):.0f},{Y(px):.0f}"
-        for h, fr in (snap.get("free4") or []):
-            r = wrap(h - yaw)
-            ln = min(fr + LIDAR_AHEAD, 4.0)
-            ex, ey = cx0 + ln * math.cos(r), cy0 + ln * math.sin(r)
-            out.append(f'<line x1="{X(cy0):.0f}" y1="{Y(cx0):.0f}" x2="{X(ey):.0f}" y2="{Y(ex):.0f}" '
-                       f'stroke="#9a5ad0" stroke-width="1.5" stroke-dasharray="2 4"/>'
-                       f'<text x="{X(ey) + 3:.0f}" y="{Y(ex) - 3:.0f}" fill="#9a5ad0">{fr:.1f}</text>')
-
-        def leg(x0, y0, rel, ln, dashed):
-            ux, uy = math.cos(rel), math.sin(rel)
-            x1, y1 = x0 + ln * ux, y0 + ln * uy
-            nx, ny = -uy * PATH_HALF, ux * PATH_HALF
-            band = " ".join(to_px(*q) for q in ((x0 + nx, y0 + ny), (x1 + nx, y1 + ny),
-                                                 (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)))
-            dash = ' stroke-dasharray="8 6"' if dashed else ""
-            ah = " ".join(to_px(*q) for q in ((x1 + 0.12 * ux, y1 + 0.12 * uy),
-                                              (x1 - 0.08 * ux + 0.4 * nx, y1 - 0.08 * uy + 0.4 * ny),
-                                              (x1 - 0.08 * ux - 0.4 * nx, y1 - 0.08 * uy - 0.4 * ny)))
-            return (f'<polygon points="{band}" fill="#20a040" fill-opacity="0.12"/>'
-                    f'<line x1="{X(y0):.0f}" y1="{Y(x0):.0f}" x2="{X(y1):.0f}" y2="{Y(x1):.0f}" '
-                    f'stroke="#108030" stroke-width="4"{dash}/>'
-                    f'<polygon points="{ah}" fill="#108030"/>', x1, y1)
-        r1 = wrap(plan["h1"] - yaw)
-        ex1, ey1 = cx0, cy0
-        wpath = plan.get("path") or []
-        if len(wpath) >= 2:
-            # world -> robot (LiDAR) frame; pose given as the LiDAR's
-            lx, ly = snap.get("lx", 0.0), snap.get("ly", 0.0)
-            c, s_ = math.cos(yaw), math.sin(yaw)
-            rel = [(c * (px - lx) + s_ * (py - ly), -s_ * (px - lx) + c * (py - ly)) for px, py in wpath]
-            left = [(qx - PATH_HALF * math.sin(r1), qy + PATH_HALF * math.cos(r1)) for qx, qy in rel]
-            right = [(qx + PATH_HALF * math.sin(r1), qy - PATH_HALF * math.cos(r1)) for qx, qy in rel]
-            band = " ".join(to_px(*q) for q in left + right[::-1])
-            line = " ".join(to_px(*q) for q in rel)
-            out.append(f'<polygon points="{band}" fill="#20a040" fill-opacity="0.12"/>'
-                       f'<polyline points="{line}" fill="none" stroke="#108030" stroke-width="4"/>')
-            ex1, ey1 = rel[-1]
-            ux, uy = math.cos(r1), math.sin(r1)
-            ah = " ".join(to_px(*q) for q in ((ex1 + 0.12 * ux, ey1 + 0.12 * uy),
-                                              (ex1 - 0.08 * ux - 0.14 * uy, ey1 - 0.08 * uy + 0.14 * ux),
-                                              (ex1 - 0.08 * ux + 0.14 * uy, ey1 - 0.08 * uy - 0.14 * ux)))
-            out.append(f'<polygon points="{ah}" fill="#108030"/>')
-        else:
-            svg1, ex1, ey1 = leg(cx0, cy0, r1, max(plan["l1"], 0.05), False)
-            out.append(svg1)
-        if plan.get("h2") is not None:
-            svg2, _, _ = leg(ex1, ey1, wrap(plan["h2"] - yaw), max(plan["l2"], 0.05), True)
-            out.append(svg2)
     # camera strip readings (green; filled = inside the robot's path)
     info = snap.get("info", {})
     for v, an, inp in zip(info.get("c_strips", []), strip_angles(), info.get("c_inpath", [])):
@@ -873,12 +554,12 @@ h2{font-size:16px;margin:18px 0 6px}.big{font-size:22px;font-weight:bold}
   <span style="background:#e02020"></span>obstacle in the path<br>
   <span style="border:2px solid #3060d0"></span>remembered
   <span style="background:#20a040;border-radius:5px"></span>camera strip (filled = in path)
-  <span style="background:#4a7bd8"></span>robot, dashed circle = turn room<br>
-  <span style="background:#108030"></span>planned path (dashed = next leg)
-  <span style="border-top:2px dotted #9a5ad0;height:0"></span>house directions, free m</div></div>
+  <span style="background:#4a7bd8"></span>robot, dashed circle = turn room</div></div>
  <div><div class="cam" id="cam"><img id="camimg"></div>
   <table id="info"></table></div>
 </div>
+<h2>Map of the run so far (black = walls/furniture, blue = floor walked, green = route walked, orange = heading to new floor, red = robot)</h2>
+<img id="map" style="max-width:100%;border:1px solid #ccc">
 <h2 id="stoph">Last stop: none yet</h2>
 <div class="row"><img id="sscene" width="500" height="500" style="display:none">
  <div><div class="cam" id="scam" style="display:none"><img id="scamimg"></div><table id="sinfo"></table></div></div>
@@ -890,8 +571,7 @@ function table(el,d){el.innerHTML=
    (d.cam_dir_ok?"":" (IGNORED: taken before a turn)")+"</td></tr>"+
  "<tr><td><b>merged</b></td><td>"+f(d.merged)+" m via "+d.merged_src+", obstacle side "+d.merged_side+"</td></tr>"+
  "<tr><td><b>decision</b></td><td>"+d.action+"</td></tr>"+
- "<tr><td><b>plan</b></td><td>"+d.plan_txt+"</td></tr>"+
- "<tr><td>walls</td><td>"+d.walls_txt+"</td></tr>"+
+ "<tr><td>explored</td><td>"+(d.visited*0.25).toFixed(1)+" m\u00b2 of floor explored</td></tr>"+
  "<tr><td>turn room</td><td>"+(d.tb>=2?"TOO CLOSE TO TURN":"ok")+" (near L "+d.near_l+", R "+d.near_r+")</td></tr>"+
  "<tr><td>LiDAR mode</td><td>"+d.l_info+", LiDAR tilt "+(d.tilt===null||d.tilt===undefined?"UNKNOWN (no IMU data: not straightened)":f(d.tilt)+" deg, straightened")+"</td></tr>"}
 function strips(el,d){el.querySelectorAll(".strip").forEach(e=>e.remove());
@@ -904,6 +584,7 @@ async function tick(){if(document.getElementById("pause").checked)return;const t
   document.getElementById("act").textContent=d.action;table(document.getElementById("info"),d);
   strips(document.getElementById("cam"),d);
   document.getElementById("scene").src="scene.svg?"+t;document.getElementById("camimg").src="cam.png?"+t;
+  if(!window.lastMap||t-window.lastMap>2000){window.lastMap=t;document.getElementById("map").src="map.png?"+t}
   const s=await (await fetch("stop.json?"+t)).json();
   if(s.t&&s.t!==lastStop){lastStop=s.t;
    document.getElementById("stoph").textContent="Last stop: "+new Date(s.t*1000).toLocaleTimeString()+" - "+s.action;
@@ -969,6 +650,11 @@ class LiveView:
                 try:
                     if path in ("", "index.html"):
                         return self._send(VIEW_HTML.encode(), "text/html; charset=utf-8")
+                    if path == "map.png":
+                        img = view.map_fn() if getattr(view, "map_fn", None) else None
+                        if img is None:
+                            img = png_bytes(np.full((60, 60), 240, np.uint8))
+                        return self._send(img, "image/png")
                     which = "stop" if path.startswith("stop") else "live"
                     snap = view._get(which) or {}
                     if path.endswith(".json"):
@@ -1018,6 +704,220 @@ def level_rotation(acc):
     return np.eye(3) + vx + vx @ vx / (1.0 + c)
 
 
+# ---------------------------------------------------------------- exploring + map
+class Explorer:
+    """Remembers where the robot has walked (0.5 m squares) and every obstacle
+    it has confirmed (10 cm squares), for the whole run. From that it tells
+    the walking process, for 8 directions around the robot, how far it is
+    free and how much of the floor that way it has NOT walked yet, so it can
+    head for new places. It also draws the map of everything seen so far."""
+
+    VCELL = 0.5
+    DIRS = (0, 45, 90, 135, 180, -135, -90, -45)
+
+    def __init__(self):
+        self.visited = {}         # (i, j) -> times seen there
+        self.occ = set()          # obstacle squares (memory cell keys, 10 cm)
+        self.trail = []           # body centre positions
+        self.map_t = 0.0
+        self.map_png = None
+        self.hint = None          # world heading toward the nearest new floor
+        self.route = []           # route there (world points), for the map
+        self.hint_xy, self.hint_t = None, -1e9
+        self.goal = None          # the new-floor spot it is heading for (kept until reached)
+
+    def update(self, x, y, yaw, mem, obst_lidar):
+        cx, cy = x - LIDAR_AHEAD * math.cos(yaw), y - LIDAR_AHEAD * math.sin(yaw)
+        # everything within ~1 m of where it walked counts as explored
+        ci, cj = int(math.floor(cx / self.VCELL)), int(math.floor(cy / self.VCELL))
+        for di in (-2, -1, 0, 1, 2):
+            for dj in (-2, -1, 0, 1, 2):
+                qx, qy = (ci + di + 0.5) * self.VCELL, (cj + dj + 0.5) * self.VCELL
+                if math.hypot(qx - cx, qy - cy) <= 1.0:
+                    key = (ci + di, cj + dj)
+                    self.visited[key] = self.visited.get(key, 0) + 1
+        if not self.trail or math.hypot(cx - self.trail[-1][0], cy - self.trail[-1][1]) > 0.1:
+            self.trail.append((cx, cy))
+        self.occ.update(k for k, e in mem.cells.items() if e[1] == "view")
+        # obstacles for the rays: this frame + remembered
+        c, s = math.cos(yaw), math.sin(yaw)
+        pts = [np.c_[x + c * obst_lidar[:, 0] - s * obst_lidar[:, 1],
+                     y + s * obst_lidar[:, 0] + c * obst_lidar[:, 1]]] if len(obst_lidar) else []
+        if mem.cells:
+            k = np.array(list(mem.cells.keys()), dtype=np.float64)
+            pts.append((k + 0.5) * mem.cell)
+        pw = np.vstack(pts) if pts else np.zeros((0, 2))
+        rays = []
+        for deg in self.DIRS:
+            h = yaw + math.radians(deg)
+            u, v = math.cos(h), math.sin(h)
+            free = 4.0
+            if len(pw):
+                dx, dy = pw[:, 0] - cx, pw[:, 1] - cy
+                fwd, lat = u * dx + v * dy, -v * dx + u * dy
+                sel = fwd[(fwd > 0.05) & (np.abs(lat) < PATH_HALF)]
+                if len(sel) >= 3:
+                    free = float(min(4.0, np.partition(sel, 2)[2]))
+            # how much of the floor that way (up to 3 m, within free) is new
+            n = new = 0
+            for dist in np.arange(0.75, min(free, 3.0) + 1e-6, 0.25):
+                for off in (-0.5, 0.0, 0.5):
+                    px, py = cx + dist * u - off * v, cy + dist * v + off * u
+                    n += 1
+                    if (int(math.floor(px / self.VCELL)), int(math.floor(py / self.VCELL))) not in self.visited:
+                        new += 1
+            rays.append([deg, free - LIDAR_AHEAD, (new / n) if n else 0.0])
+        now = time.time()
+        if (self.hint_xy is None or math.hypot(cx - self.hint_xy[0], cy - self.hint_xy[1]) > 1.0
+                or now - self.hint_t > 5.0):
+            self.hint_xy, self.hint_t = (cx, cy), now
+            self.find_new_floor(cx, cy, pw, yaw)
+        return dict(rays=rays, n_visited=len(self.visited), hint=self.hint,
+                    route=self.route[:12])
+
+    def find_new_floor(self, cx, cy, pw, yaw=0.0):
+        """Route (on 25 cm squares, through gaps of 0.6 m or more) to the nearest
+        floor not walked yet, at least 1.5 m away. Squares nothing has been
+        seen on count as open. Sets self.hint (world heading to follow)."""
+        G = 0.25
+        occ_pts = [((i + 0.5) * 0.1, (j + 0.5) * 0.1) for i, j in self.occ]
+        allp = np.array(occ_pts + [(cx, cy)] + ([tuple(q) for q in pw[::4]] if len(pw) else []))
+        x0, y0 = allp.min(axis=0) - 3.0
+        x1, y1 = allp.max(axis=0) + 3.0
+        NX, NY = int((x1 - x0) / G) + 1, int((y1 - y0) / G) + 1
+        if NX * NY > 250000:
+            self.hint, self.route = None, []
+            return
+        blocked = np.zeros((NX, NY), bool)
+        obs = np.array(occ_pts + ([tuple(q) for q in pw] if len(pw) else [])) if (occ_pts or len(pw)) else np.zeros((0, 2))
+        if len(obs):
+            ij = np.floor((obs - [x0, y0]) / G).astype(int)
+            ij = ij[(ij[:, 0] >= 0) & (ij[:, 0] < NX) & (ij[:, 1] >= 0) & (ij[:, 1] < NY)]
+            for di in (-1, 0, 1):                       # grow by ~0.3 m (robot half width + margin)
+                for dj in (-1, 0, 1):
+                    ii = np.clip(ij[:, 0] + di, 0, NX - 1)
+                    jj = np.clip(ij[:, 1] + dj, 0, NY - 1)
+                    blocked[ii, jj] = True
+        si, sj = int((cx - x0) / G), int((cy - y0) / G)
+        for di in (-1, 0, 1):                           # where the robot stands is open
+            for dj in (-1, 0, 1):
+                if 0 <= si + di < NX and 0 <= sj + dj < NY:
+                    blocked[si + di, sj + dj] = False
+        from collections import deque
+
+        def is_new(wx, wy):
+            return (int(math.floor(wx / self.VCELL)), int(math.floor(wy / self.VCELL))) not in self.visited
+        # keep the current target until it is explored (reached) or unreachable
+        keep_goal = None
+        if self.goal is not None and is_new(*self.goal):
+            gi, gj = int((self.goal[0] - x0) / G), int((self.goal[1] - y0) / G)
+            if 0 <= gi < NX and 0 <= gj < NY:
+                keep_goal = (gi, gj)
+        par = {(si, sj): None}
+        depth = {(si, sj): 0}
+        dq = deque([(si, sj)])
+        goal, cands, first = None, [], None
+        while dq:
+            i0, j0 = dq.popleft()
+            wx, wy = x0 + (i0 + 0.5) * G, y0 + (j0 + 0.5) * G
+            if keep_goal is not None:
+                if (i0, j0) == keep_goal:
+                    goal = (i0, j0)
+                    break
+            elif math.hypot(wx - cx, wy - cy) >= 2.0 and is_new(wx, wy):
+                if first is None:
+                    first = depth[(i0, j0)]
+                cands.append((i0, j0, wx, wy))
+            if first is not None and depth[(i0, j0)] > first + 6:
+                break                                    # 1.5 m further than the nearest: enough
+            if keep_goal is None and first is not None:
+                continue
+            for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                n_ = (i0 + di, j0 + dj)
+                if 0 <= n_[0] < NX and 0 <= n_[1] < NY and n_ not in par and not blocked[n_]:
+                    if di and dj and (blocked[i0 + di, j0] or blocked[i0, j0 + dj]):
+                        continue                         # no cutting corners
+                    par[n_] = (i0, j0)
+                    depth[n_] = depth[(i0, j0)] + 1
+                    dq.append(n_)
+        if keep_goal is None and cands:
+            # about equally near: take the one most in front of the robot
+            goal = min(cands, key=lambda c_: abs(wrap(math.atan2(c_[3] - cy, c_[2] - cx) - yaw)))[:2]
+        if goal is None and keep_goal is not None:      # old target unreachable: pick a new one
+            self.goal = None
+            return self.find_new_floor(cx, cy, pw)
+        if goal is None:
+            self.hint, self.route, self.goal = None, [], None
+            return
+        self.goal = (x0 + (goal[0] + 0.5) * G, y0 + (goal[1] + 0.5) * G)
+        cells = []
+        k = goal
+        while k is not None:
+            cells.append(k)
+            k = par[k]
+        cells.reverse()
+        self.route = [[x0 + (i + 0.5) * G, y0 + (j + 0.5) * G] for i, j in cells]
+        aim = self.route[-1]
+        for q in self.route[1:]:                        # first route point ~1.2 m away
+            if math.hypot(q[0] - cx, q[1] - cy) >= 1.2:
+                aim = q
+                break
+        self.hint = math.atan2(aim[1] - cy, aim[0] - cx)
+
+    def draw(self, x, y, yaw, now, path=None):
+        """Top-down map of the whole run: obstacles black, walked floor blue,
+        route green, robot red. Redrawn at most every 2 s; also saved to a file."""
+        if self.map_png is not None and now - self.map_t < 2.0:
+            return self.map_png
+        self.map_t = now
+        pts = [((i + 0.5) * 0.1, (j + 0.5) * 0.1) for i, j in self.occ] + self.trail
+        if not pts:
+            return None
+        P = np.array(pts)
+        x0, y0 = P.min(axis=0) - 1.0
+        x1, y1 = P.max(axis=0) + 1.0
+        sc = 20.0                                             # pixels per metre
+        W, H = int((x1 - x0) * sc) + 1, int((y1 - y0) * sc) + 1
+        if W * H > 4_000_000:
+            sc = math.sqrt(4_000_000 / ((x1 - x0) * (y1 - y0)))
+            W, H = int((x1 - x0) * sc) + 1, int((y1 - y0) * sc) + 1
+        img = np.full((H, W, 3), 250, np.uint8)
+
+        def px(wx, wy):                                      # world -> pixel (x right, y up)
+            return int((wx - x0) * sc), H - 1 - int((wy - y0) * sc)
+        vs = max(1, int(self.VCELL * sc))
+        for i, j in self.visited:
+            c0, r0 = px(i * self.VCELL, (j + 1) * self.VCELL)
+            img[max(r0, 0):max(r0 + vs, 0), max(c0, 0):max(c0 + vs, 0)] = (205, 225, 250)
+        os_ = max(1, int(0.1 * sc))
+        for i, j in self.occ:
+            c0, r0 = px(i * 0.1, (j + 1) * 0.1)
+            img[max(r0, 0):max(r0 + os_, 0), max(c0, 0):max(c0 + os_, 0)] = (30, 30, 30)
+        for (ax_, ay_), (bx_, by_) in zip(self.trail[:-1], self.trail[1:]):
+            for t in np.linspace(0, 1, 6):
+                c0, r0 = px(ax_ + t * (bx_ - ax_), ay_ + t * (by_ - ay_))
+                if 0 <= r0 < H and 0 <= c0 < W:
+                    img[max(r0 - 1, 0):r0 + 2, max(c0 - 1, 0):c0 + 2] = (20, 150, 60)
+        for qx, qy in self.route:                            # where it is heading (orange)
+            c0, r0 = px(qx, qy)
+            if 0 <= r0 < H and 0 <= c0 < W:
+                img[max(r0 - 2, 0):r0 + 3, max(c0 - 2, 0):c0 + 3] = (240, 140, 20)
+        c0, r0 = px(x, y)
+        img[max(r0 - 4, 0):r0 + 5, max(c0 - 4, 0):c0 + 5] = (220, 30, 30)
+        for t in np.linspace(0, 0.6, 8):                     # heading tick
+            c1, r1 = px(x + t * math.cos(yaw), y + t * math.sin(yaw))
+            if 0 <= r1 < H and 0 <= c1 < W:
+                img[max(r1 - 1, 0):r1 + 2, max(c1 - 1, 0):c1 + 2] = (220, 30, 30)
+        self.map_png = png_bytes(img)
+        if path:
+            try:
+                with open(path, "wb") as fh:
+                    fh.write(self.map_png)
+            except OSError:
+                pass
+        return self.map_png
+
+
 def run_sensor(a):
     import rclpy
     from rclpy.node import Node
@@ -1033,13 +933,9 @@ def run_sensor(a):
     plane = {"coef": None, "t": 0.0, "src": None}
     fstate = {"checked": 0.0, "since": None, "saved": load_floor(), "saved_t": 0.0}
     mem = ObstacleMemory()
-    planner = Planner()
-    back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)   # the walking process's plan
-    back.bind(("127.0.0.1", a.port + 1))
-    back.setblocking(False)
-    brain_said = {"target": None}
-    st = dict(x=None, y=None, yaw=None, pose_t=0.0, lidar_t=0.0, seq=0, l_mem=False, tb=0, l_fit_t=0.0,
-              house=None, house_conf=0.0, free4=None, plan=None, centre=0.0, brain_state="",
+    explorer = Explorer()
+    map_file = os.path.expanduser("~/wander_map.png")
+    st = dict(rays=None, n_visited=0, x=None, y=None, yaw=None, pose_t=0.0, lidar_t=0.0, seq=0, l_mem=False, tb=0, l_fit_t=0.0,
               near_l=0, near_r=0, tb_l=0, tb_r=0, room_l=0, room_r=0,
               l_ok=False, l_info="", l_front=None, l_side=0, l_open_l=None,
               l_open_r=None, cam_t=0.0, cam_n=0, cam_yaw=None, c_front=None, c_side=0,
@@ -1048,6 +944,8 @@ def run_sensor(a):
     view = LiveView(a) if a.view_port else None
     if view is not None and not view.ok:
         view = None
+    if view is not None:
+        view.map_fn = lambda: explorer.map_png
     use_cam = not a.no_camera
     imu = {"acc": None, "t": 0.0}
 
@@ -1108,27 +1006,24 @@ def run_sensor(a):
             res["near_l"], res["near_r"] = mem.side_near(st["x"], st["y"], st["yaw"])
             res["tb_l"], res["tb_r"] = mem.turn_blocked_sides(st["x"], st["y"], st["yaw"])
             res["room_l"], res["room_r"] = mem.turn_blocked_sides(st["x"], st["y"], st["yaw"], 0.25)
-            while True:
-                try:
-                    brain_said.update(json.loads(back.recvfrom(4096)[0]))
-                except (BlockingIOError, ValueError):
-                    break
-            fresh_brain = now - brain_said.get("t", 0) < 1.0
-            ask = fresh_brain and brain_said.get("replan", False) and \
-                brain_said.get("t", 0) > planner.last_t
-            if not fresh_brain and now - planner.last_t > 0.5:
-                ask = True                      # nobody walking (check mode): keep it live
-            res.update(planner.update(keep.get("obst4", np.zeros((0, 2))), st["x"], st["y"],
-                                      st["yaw"], mem, a.stop, now, force=ask))
-            res["brain_state"] = brain_said.get("state", "") if fresh_brain else ""
+            # real room to spin: the body's corners sweep ~0.49 m around its centre
+            ccx = st["x"] - LIDAR_AHEAD * math.cos(st["yaw"])
+            ccy = st["y"] - LIDAR_AHEAD * math.sin(st["yaw"])
+            if mem.cells:
+                kk = np.array(list(mem.cells.keys()), dtype=np.float64)
+                res["sweep"] = int((np.hypot((kk[:, 0] + 0.5) * mem.cell - ccx,
+                                             (kk[:, 1] + 0.5) * mem.cell - ccy) < 0.55).sum())
+            else:
+                res["sweep"] = 0
+            res.update(explorer.update(st["x"], st["y"], st["yaw"], mem,
+                                       keep.get("obst4", np.zeros((0, 2)))))
+            explorer.draw(st["x"], st["y"], st["yaw"], now, map_file)
         st.update(res)
         st["lidar_t"] = now
         st["seq"] += 1
         if view is not None:
             try:
-                view.update(dict(info=view_info(st, a, use_cam), plan=st.get("plan"),
-                                 lx=st["x"], ly=st["y"],
-                                 yaw=st["yaw"], free4=st.get("free4"), all=keep.get("all"),
+                view.update(dict(info=view_info(st, a, use_cam), all=keep.get("all"),
                                  band=keep.get("band"), path=keep.get("path"),
                                  mem=robot_frame_cells(mem, st["x"], st["y"], st["yaw"])))
             except Exception as e:  # noqa  (the view must never stop the robot)
@@ -1136,19 +1031,8 @@ def run_sensor(a):
 
     def on_depth(m):
         d = np.frombuffer(bytes(m.data), dtype=np.uint16).reshape(m.height, m.width)
-        res = cam_analyze(d)
-        st.update(res)
+        st.update(cam_analyze(d))
         st["cam_t"] = time.time()
-        # close camera hits go on the planning map for 15 s (low things the
-        # LiDAR band does not see); 1.2 m: beyond that it is the floor
-        if st["yaw"] is not None:
-            cy_, sy_ = math.cos(st["yaw"]), math.sin(st["yaw"])
-            hits = []
-            for v, an in zip(res["c_strips"], strip_angles(d.shape[1])):
-                if v is not None and v < 1.2:
-                    fx_, fy_ = v, v * math.tan(an)
-                    hits.append((st["x"] + cy_ * fx_ - sy_ * fy_, st["y"] + sy_ * fx_ + cy_ * fy_))
-            planner.add_camera(hits, st["cam_t"])
         st["cam_yaw"] = st["yaw"]           # heading when this picture arrived
         st["cam_n"] += 1
 
@@ -1185,20 +1069,12 @@ class Link:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", port))
         self.sock.setblocking(False)
-        self.port = port
         self.last = None
-
-    def tell(self, msg):
-        try:
-            msg["t"] = time.time()
-            self.sock.sendto(json.dumps(msg).encode(), ("127.0.0.1", self.port + 1))
-        except OSError:
-            pass
 
     def get(self):
         while True:
             try:
-                data, _ = self.sock.recvfrom(16384)
+                data, _ = self.sock.recvfrom(8192)
             except BlockingIOError:
                 return self.last
             self.last = json.loads(data)
@@ -1249,57 +1125,79 @@ def side_word(s):
 
 # ---------------------------------------------------------------- decisions
 class Brain:
-    """Follows the planned path (walking and turning at the same time, so
-    corners are curves). It only leaves the plan for something sudden close
-    in front (mostly the camera, or the LiDAR very close): it stops, waits,
-    and the planner routes around it. It turns in place only when the path
-    points far to the side (a U-turn)."""
-
-    LOOKAHEAD = 0.7
+    """His FORWARD / TURNING state machine, measured with the LiDAR heading."""
 
     def __init__(self, a):
         self.a = a
-        self.state = "FOLLOW"
-        self.target = None                # (kept for the old status channel)
-        self.bad_since = None
-        self.wait_since = None
-        self.no_plan_since = None
-        self.prog_t = time.time()
-        self.prog_xy = None
+        self.state = "FORWARD"
+        self.turn_dir = 1
         self.turned = 0.0
         self.prev_yaw = None
+        self.clear = 0
         self.last_seq = -1
         self.blocked = 0
-        self.replan_for = None           # plan id we asked to replace
-        self.sudden_replan = False       # that request was for a camera obstacle
-        self.cam_quiet_until = 0.0       # trusting the new plan round it until then
+        self.prog_t = time.time()
+        self.prog_xy = None
+        self.fwd_start = None            # where forward walking began (LiDAR x, y)
+        self.back_from = None
+        self.backups = 0
+        self.side_from = None            # sidestep: start (x, y, yaw) and direction
+        self.bad_since = None            # when sensor data first went missing
+        self.side_dir = 0
+        self.turn_target = None          # degrees to turn toward new floor (exploring)
+        self.check_xy = None             # where it last looked for new floor
 
-    @property
-    def replan(self):
-        return self.replan_for is not None
+    def side_scores(self, m):
+        """Exploring: how good the left and right look (open AND not walked yet).
+        None for a side with less than 1 m free."""
+        rays = {r[0]: r for r in (m.get("rays") or [])}
+        out = {}
+        for sg, degs in ((1, (45, 90)), (-1, (-45, -90))):
+            best = None
+            for dg in degs:
+                r = rays.get(dg)
+                if r is None or r[1] < 1.0:
+                    continue
+                sc = 2.0 * r[2] + min(r[1], 3.0) / 3.0
+                if best is None or sc > best[0]:
+                    best = (sc, abs(dg), r[2])
+            out[sg] = best
+        return out
 
-    def ask_replan(self, plan):
-        if self.replan_for is None:
-            self.replan_for = plan.get("id")
-
-    def lookahead_point(self, path, cx, cy):
-        P = np.asarray(path, dtype=np.float64)
-        k = int(np.argmin(np.hypot(P[:, 0] - cx, P[:, 1] - cy)))
-        left = self.LOOKAHEAD
-        px, py = cx, cy
-        for q in P[k:]:
-            ds = math.hypot(q[0] - px, q[1] - py)
-            if ds >= left:
-                t = left / ds
-                return px + t * (q[0] - px), py + t * (q[1] - py), True
-            left -= ds
-            px, py = q
-        return float(P[-1, 0]), float(P[-1, 1]), False
+    def choose_dir(self, m, side):
+        hint = m.get("hint")
+        if hint is not None:
+            err = wrap(hint - m["yaw"])
+            rays = {r_[0]: r_ for r_ in (m.get("rays") or [])}
+            want = 1 if err > 0 else -1
+            side_free = max((rays[dg][1] for dg in ((45, 90) if want > 0 else (-45, -90)) if dg in rays),
+                            default=9.0)
+            if side_free >= 0.8:
+                self.turn_target = None
+                return want
+        sc = self.side_scores(m) if m.get("rays") else {}
+        l, r = sc.get(1), sc.get(-1)
+        if l or r:
+            ls = (l[0] if l else -9) - (0.3 if side == 1 else 0)
+            rs = (r[0] if r else -9) - (0.3 if side == -1 else 0)
+            pick = l if ls >= rs else r
+            self.turn_target = pick[1] if pick[2] > 0.3 else None   # aim at new floor
+            return 1 if ls >= rs else -1
+        self.turn_target = None
+        if side != 0:
+            return -side                       # obstacle on the left -> turn right
+        ol = m["l_open_l"] if m["l_open_l"] is not None else 9.0
+        orr = m["l_open_r"] if m["l_open_r"] is not None else 9.0
+        if abs(ol - orr) > 0.2:
+            return 1 if ol > orr else -1       # toward the more open side
+        return self.turn_dir                   # no preference: keep the last way
 
     def step(self, m, use_cam):
         """Returns (vx, vy, wz, status, end_reason or None)."""
         a = self.a
         now = time.time()
+        # A short gap in sensor data (the pose or LiDAR arriving late): stand
+        # still and wait up to --grace seconds; longer than that: stop.
         bad = None
         if not pose_ok(m):
             bad = "pose lost"
@@ -1318,100 +1216,132 @@ class Brain:
         new_frame = m["seq"] != self.last_seq
         self.last_seq = m["seq"]
 
-        # the plan: where it wants to go next
-        plan = m.get("plan")
-        if not plan or not plan.get("path") or len(plan["path"]) < 2:
-            self.no_plan_since = self.no_plan_since or now
-            if now - self.no_plan_since > 4.0:
-                return 0.0, 0.0, 0.0, "", f"STOPPED: {m.get('plan_why') or 'no plan'}"
-            self.prog_t = now
-            return 0.0, 0.0, 0.0, "planning...", None
-        self.no_plan_since = None
-        if self.replan_for is not None and plan.get("id") != self.replan_for:
-            self.replan_for = None                       # the new plan has arrived
-            if self.sudden_replan:                       # it goes round what the camera saw
-                self.cam_quiet_until, self.sudden_replan = now + 4.0, False
-                self.wait_since, self.blocked = None, 0
-        if plan.get("why") and plan["why"] != getattr(self, "last_why", ""):
-            say(f"Plan: {plan['why']}")
-        self.last_why = plan.get("why", "")
-        yaw = m["yaw"]
-        cx, cy = m["x"] - LIDAR_AHEAD * math.cos(yaw), m["y"] - LIDAR_AHEAD * math.sin(yaw)
-        lx, ly, more = self.lookahead_point(plan["path"], cx, cy)
-        P = np.asarray(plan["path"])
-        k = int(np.argmin(np.hypot(P[:, 0] - cx, P[:, 1] - cy)))
-        remaining = float(np.hypot(*np.diff(P[k:], axis=0).T).sum()) if k < len(P) - 1 else 0.0
-        if remaining < a.replan_at:
-            self.ask_replan(plan)                        # nearly at the end: plan the next bit
-        alpha = wrap(math.atan2(ly - cy, lx - cx) - yaw)
-        dist_left = math.hypot(lx - cx, ly - cy)
-
-        # something sudden close in front (camera, or LiDAR right in front of
-        # the body): no walking forward; wait, the planner then goes round it
-        body = m.get("l_front_body")
-        cam_sudden = src == "camera" and d < a.stop and now > self.cam_quiet_until
-        sudden = cam_sudden or (body is not None and body < a.emergency)
-        if sudden and self.wait_since is not None and now - self.wait_since > a.wait:
-            self.ask_replan(plan)                        # it is on the map now: go round it
-            self.sudden_replan = True
-        if new_frame:
-            self.blocked = self.blocked + 1 if sudden else 0
-        if self.blocked >= 2:
-            if self.wait_since is None:
-                self.wait_since = now
-                say(f"SUDDEN obstacle {d:.2f} m ({src}): stopping, then going around it")
-            self.prog_t = now
-            if now - self.wait_since > a.wait + 6.0:
-                return 0.0, 0.0, 0.0, "", f"STOPPED: something stays {d:.2f} m in front ({src})"
-            if now - self.wait_since > a.wait and abs(alpha) > math.radians(25):
-                self.state = "ROTATE"              # the new path goes round it: face it first
-            else:
-                self.state = "WAIT"
-                return 0.0, 0.0, 0.0, f"WAIT ({src} {d:.2f} m)", None
-        else:
-            self.wait_since = None
-            if self.state == "WAIT":
-                self.state = "FOLLOW"
-
-        if self.state == "ROTATE" or abs(alpha) > math.radians(a.rotate_above):
-            # the path points backwards (or round a sudden obstacle): turn on the spot
-            if self.state != "ROTATE":
+        if self.state == "FORWARD":
+            if new_frame:
+                self.blocked = self.blocked + 1 if d < a.stop else 0
+            if self.fwd_start is None:
+                self.fwd_start = (m["x"], m["y"])
+            if self.blocked >= 2:
+                self.prog_t = now
                 if m.get("tb", 0) >= 2:
-                    return 0.0, 0.0, 0.0, "", (f"STOPPED: the path turns back but something is within "
-                                               f"{TURN_RADIUS:.2f} m of the body, too tight to turn")
-                self.state, self.turned, self.prev_yaw = "ROTATE", 0.0, yaw
-                say(f"Turning on the spot {math.degrees(alpha):+.0f} deg to follow the path")
-            if self.prev_yaw is None:
-                self.prev_yaw = yaw
-            self.turned += wrap(yaw - self.prev_yaw)
-            self.prev_yaw = yaw
-            self.prog_t = now
-            if abs(alpha) < math.radians(15) or abs(self.turned) > math.radians(200):
-                self.state, self.prev_yaw, self.turned = "FOLLOW", None, 0.0
-                if self.blocked >= 2:
-                    return 0.0, 0.0, 0.0, "facing the new path", None
-            else:
-                rate = a.turn_rate if abs(alpha) > math.radians(30) else 0.08
-                return 0.0, 0.0, math.copysign(rate, alpha), (f"TURNING on the spot, "
-                                                              f"{math.degrees(alpha):+.0f} deg to go"), None
+                    # 1) one side tight, the other side clear: step sideways into the clear side
+                    tl, tr = m.get("tb_l", 0), m.get("tb_r", 0)
+                    rl, rr = m.get("room_l", 0), m.get("room_r", 0)
+                    sd = -1 if (tl >= 2 and rr < 2) else 1 if (tr >= 2 and rl < 2) else 0
+                    if sd != 0 and self.backups < 3:
+                        self.state, self.side_dir, self.blocked = "SIDESTEP", sd, 0
+                        self.side_from = (m["x"], m["y"], m["yaw"])
+                        self.backups += 1
+                        say(f"OBSTACLE {d:.2f} m, too tight to turn: stepping "
+                            f"{'left' if sd > 0 else 'right'} to make room")
+                        return 0.0, 0.0, 0.0, "stopping", None
+                    # 2) back up over ground it has just walked on (known clear)
+                    walked = math.hypot(m["x"] - self.fwd_start[0], m["y"] - self.fwd_start[1])
+                    if walked >= a.back + 0.05 and self.backups < 3:
+                        self.state, self.back_from, self.blocked = "BACKING", (m["x"], m["y"]), 0
+                        self.backups += 1
+                        say(f"OBSTACLE {d:.2f} m but too tight to turn: backing up {a.back:.2f} m")
+                        return 0.0, 0.0, 0.0, "stopping", None
+                    return 0.0, 0.0, 0.0, "", (f"STOPPED: obstacle {d:.2f} m ahead and something within "
+                                               f"{TURN_RADIUS:.2f} m of the body on both sides, too tight "
+                                               f"to turn safely")
+                self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
+                self.turn_dir = self.choose_dir(m, side)
+                self.blocked = 0
+                say(f"OBSTACLE {d:.2f} m ({src}, {side_word(side)}): turning "
+                    f"{'left' if self.turn_dir > 0 else 'right'}")
+                return 0.0, 0.0, 0.0, "stopping", None
+            # exploring: steer toward the nearest floor not walked yet; if it
+            # is far to the side, turn on the spot to face it
+            hint = m.get("hint")
+            explore_wz = 0.0
+            if hint is not None:
+                err = wrap(hint - m["yaw"])
+                if abs(err) > math.radians(70) and d > a.slow and m.get("sweep", 0) < 2:
+                    self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
+                    self.turn_dir = 1 if err > 0 else -1
+                    self.turn_target = abs(math.degrees(err))
+                    say(f"EXPLORING: new floor is {'left' if err > 0 else 'right'} "
+                        f"{abs(math.degrees(err)):.0f} deg, turning to it")
+                    return 0.0, 0.0, 0.0, "stopping", None
+                explore_wz = max(-0.12, min(0.12, 0.5 * err))
+            # stuck check: walking but not moving
+            if self.prog_xy is None or math.hypot(m["x"] - self.prog_xy[0],
+                                                  m["y"] - self.prog_xy[1]) > 0.15:
+                self.prog_xy, self.prog_t = (m["x"], m["y"]), now
+            elif now - self.prog_t > 10.0:
+                return 0.0, 0.0, 0.0, "", "STOPPED: not moving forward for 10 s (stuck?)"
+            v = a.speed if d > a.slow else a.slow_speed
+            # keep turning room: veer gently away from something close on one side
+            nl, nr = m.get("near_l", 0), m.get("near_r", 0)
+            wz, veer = explore_wz, (", heading for new floor" if abs(explore_wz) > 0.02 else "")
+            if nl >= 2 and nr < 2:
+                wz, veer = -a.veer, ", veering right"
+            elif nr >= 2 and nl < 2:
+                wz, veer = a.veer, ", veering left"
+            return v, 0.0, wz, f"{'FORWARD' if d > a.slow else 'SLOW'} {d:.2f} m ({src}){veer}", None
 
-        self.state = "FOLLOW"
-        if not more and dist_left < 0.25:
-            self.prog_t = now
-            return 0.0, 0.0, 0.0, "end of the plan, re-planning", None
-        # pure pursuit: walk and turn together, slower in sharp curves / near things
-        v = a.speed * max(0.35, math.cos(alpha) ** 2)
-        if d < a.slow:
-            v = min(v, a.slow_speed)
-        curv = 2.0 * math.sin(alpha) / self.LOOKAHEAD
-        wz = max(-a.max_turn, min(a.max_turn, v * curv))
-        if self.prog_xy is None or math.hypot(m["x"] - self.prog_xy[0], m["y"] - self.prog_xy[1]) > 0.15:
-            self.prog_xy, self.prog_t = (m["x"], m["y"]), now
-        elif now - self.prog_t > 10.0:
-            return 0.0, 0.0, 0.0, "", "STOPPED: not moving for 10 s (stuck?)"
-        word = "CURVE" if abs(math.degrees(alpha)) > 8 else "STRAIGHT"
-        return v, 0.0, wz, (f"{word} {math.degrees(alpha):+.0f} deg, path {plan['l1']:.1f} m, "
-                            f"ahead {d:.2f} m ({src})"), None
+        if self.state == "SIDESTEP":
+            x0, y0, yaw0 = self.side_from
+            dx, dy = m["x"] - x0, m["y"] - y0
+            lat = -math.sin(yaw0) * dx + math.cos(yaw0) * dy        # + = moved left
+            moved = lat * self.side_dir                                  # + = the way we want
+            if moved < -0.04:
+                return 0.0, 0.0, 0.0, "", ("STOPPED: side-step went the WRONG way (the sign of "
+                                           "linear.y is opposite to what I assumed)")
+            if m.get("tb", 0) < 2:
+                self.state, self.blocked = "FORWARD", 2       # room now: turn at once
+                say(f"Room to turn after stepping {abs(lat):.2f} m")
+                return 0.0, 0.0, 0.0, "room to turn", None
+            target_tight = m.get("tb_l", 0) if self.side_dir > 0 else m.get("tb_r", 0)
+            if target_tight >= 2:
+                return 0.0, 0.0, 0.0, "", "STOPPED: no room to step sideways either"
+            if moved > a.side_max:
+                return 0.0, 0.0, 0.0, "", (f"STOPPED: stepped {moved:.2f} m sideways and still "
+                                           f"too tight to turn")
+            if now - self.prog_t > 12.0 and moved < 0.03:
+                return 0.0, 0.0, 0.0, "", "STOPPED: side-step is not moving the robot"
+            return 0.0, self.side_dir * a.side_speed, 0.0, f"SIDESTEP {moved:.2f} m", None
+
+        if self.state == "BACKING":
+            gone = math.hypot(m["x"] - self.back_from[0], m["y"] - self.back_from[1])
+            if gone >= a.back:
+                self.state, self.blocked = "FORWARD", 2      # re-check at once: turn if room now
+                return 0.0, 0.0, 0.0, "backed up", None
+            if now - self.prog_t > 15.0 and gone < 0.05:
+                return 0.0, 0.0, 0.0, "", "STOPPED: could not back up"
+            return -a.back_speed, 0.0, 0.0, f"BACKING {gone:.2f} of {a.back:.2f} m", None
+
+        # TURNING
+        self.turned += wrap(m["yaw"] - self.prev_yaw)
+        self.prev_yaw = m["yaw"]
+        self.prog_xy, self.prog_t = None, now
+        deg = abs(math.degrees(self.turned))
+        if m.get("tb", 0) >= 2:
+            return 0.0, 0.0, 0.0, "", (f"STOPPED: something came within {TURN_RADIUS:.2f} m of the "
+                                  f"body while turning, too tight to keep turning")
+        if deg >= 360:
+            return 0.0, 0.0, 0.0, "", "STOPPED: turned a full circle and still blocked (boxed in)"
+        if new_frame:
+            # "clear" is judged by the LiDAR alone while turning: it sees the new
+            # direction at once, the camera lags up to 2 s and made it over-turn
+            ld = m["l_front"] if m["l_front"] is not None else 9.0
+            need, room = a.min_turn, a.slow
+            if self.turn_target is not None:
+                hint = m.get("hint")
+                if deg > self.turn_target + 60:
+                    self.turn_target = None       # that way did not work out
+                elif hint is not None and abs(wrap(hint - m["yaw"])) < math.radians(10):
+                    need, room = 0.0, a.stop       # facing the new floor: go if 0.8 m is free
+                else:
+                    need = max(need, self.turn_target - 10)
+            self.clear = self.clear + 1 if (deg >= need and ld > room) else 0
+        if self.clear >= a.clear_frames:
+            self.state, self.fwd_start, self.backups = "FORWARD", None, 0
+            self.turn_target, self.check_xy = None, (m["x"], m["y"])
+            say(f"Clear ({d:.2f} m) after turning {deg:.0f} deg: walking")
+            return 0.0, 0.0, 0.0, "clear", None
+        return 0.0, 0.0, self.turn_dir * a.turn_rate, f"TURNING {deg:.0f} deg, ahead {d:.2f} m", None
 
 
 # ---------------------------------------------------------------- check
@@ -1585,8 +1515,6 @@ def wander_loop(a, link, send, hold, use_cam, node=None, rclpy=None):
             m = link.get()
             prev = brain.state
             vx, vy, wz, status, end = brain.step(m, use_cam)
-            if hasattr(link, "tell"):
-                link.tell({"state": brain.state, "replan": brain.replan})
             if end:
                 reason = end
                 break
@@ -1633,7 +1561,7 @@ def main():
     ap.add_argument("--stand", action="store_true",
                     help="with --check: stand up (but do not walk) while checking")
     ap.add_argument("--sensor", action="store_true", help=argparse.SUPPRESS)
-    ap.add_argument("--minutes", type=float, default=3.0)
+    ap.add_argument("--minutes", type=float, default=5.0)
     ap.add_argument("--no-camera", action="store_true", help="LiDAR only")
     ap.add_argument("--speed", type=float, default=0.15)
     ap.add_argument("--slow-speed", type=float, default=0.10)
@@ -1642,8 +1570,7 @@ def main():
     ap.add_argument("--slow", type=float, default=1.2,
                     help="slow below this; also 'clear' after a turn means beyond this")
     ap.add_argument("--min-turn", type=float, default=20.0, help="degrees")
-    ap.add_argument("--veer", type=float, default=0.10,
-                    help="rad/s, most it steers while walking to stay parallel to the walls")
+    ap.add_argument("--veer", type=float, default=0.10, help="rad/s, to keep turning room")
     ap.add_argument("--back", type=float, default=0.30, help="m to back up when too tight to turn")
     ap.add_argument("--back-speed", type=float, default=0.08)
     ap.add_argument("--grace", type=float, default=2.0,
@@ -1651,15 +1578,6 @@ def main():
     ap.add_argument("--side-speed", type=float, default=0.06, help="m/s when side-stepping")
     ap.add_argument("--side-max", type=float, default=0.35, help="most it side-steps (m)")
     ap.add_argument("--clear-frames", type=int, default=2)
-    ap.add_argument("--replan-at", type=float, default=0.5,
-                    help="m of path left when the next path is planned")
-    ap.add_argument("--emergency", type=float, default=0.30,
-                    help="m: stop at once for anything this close ahead (LiDAR)")
-    ap.add_argument("--wait", type=float, default=1.5,
-                    help="seconds to stand still after a sudden obstacle before re-planning round it")
-    ap.add_argument("--rotate-above", type=float, default=100.0,
-                    help="degrees: turn on the spot when the path points further to the side")
-    ap.add_argument("--max-turn", type=float, default=0.25, help="rad/s, sharpest curve while walking")
     ap.add_argument("--xmin", type=float, default=0.60)
     ap.add_argument("--band-lo", type=float, default=0.05,
                     help="LiDAR obstacles: lowest height ABOVE THE LIDAR (his value)")
@@ -1667,7 +1585,7 @@ def main():
                     help="LiDAR obstacles: highest height above the LiDAR (his value)")
     ap.add_argument("--floor-mode", action="store_true",
                     help="measure LiDAR obstacles from the floor instead (finds the floor)")
-    ap.add_argument("--turn-room", type=float, default=0.25,
+    ap.add_argument("--turn-room", type=float, default=0.45,
                     help="room (m from body centre) needed to turn in place; 0.25 = just turn")
     ap.add_argument("--zmin", type=float, default=0.10)
     ap.add_argument("--zmax", type=float, default=1.00)
