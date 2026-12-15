@@ -398,12 +398,14 @@ class Planner:
     RES, HALF = 0.10, 40            # 10 cm squares, 8 m x 8 m
     HARD, SOFT, WEIGHT = 0.36, 0.80, 4.0
     REACH, KEEP_GOING, SWITCH_MIN = 4.0, 1.3, 1.2
+    PLAN_LEN = 2.0                  # m of path kept and drawn (looks further to choose)
 
     def __init__(self):
         self.hz = None            # house angle as a unit vector of 4*angle
         self.house = None         # world angle of the walls (mod 90 deg)
         self.conf = 0.0
         self.dirn = None          # world heading it is heading along
+        self.lock, self.lock_why = None, ""   # a decision held until it has walked a bit
         self.cam = []             # (x, y, time) close camera hits, world
         self.last_t = -1e9
         self.out = None
@@ -493,10 +495,15 @@ class Planner:
         # reachable without a big detour (route at most ~1.5x the straight line; a corner is ~1.4x)
         reach_ok = np.isfinite(cost) & (rr < self.REACH) & (cost <= 1.5 * rr + 0.6)
 
+        cu, cv = math.cos(self.dirn), math.sin(self.dirn)
+        not_behind = (rx * cu + ry * cv) > -0.3        # sides: no openings behind the robot
+
         def reach(h):
             u, v = math.cos(h), math.sin(h)
             p, q = rx * u + ry * v, -rx * v + ry * u
             sel = reach_ok & (p > 0) & (np.abs(q) < p * 0.7 + 0.5)
+            if abs(wrap(h - self.dirn)) > math.radians(45) and abs(wrap(h - self.dirn)) < math.radians(135):
+                sel &= not_behind
             if not sel.any():
                 return 0.0, None
             pp = np.where(sel, p - 0.2 * np.abs(q), -9)            # far along, near the line
@@ -506,8 +513,23 @@ class Planner:
         cur = self.dirn
         left, right, back = (min(axes, key=lambda h: abs(wrap(h - cur - sg))) for sg in
                              (math.pi / 2, -math.pi / 2, math.pi))
-        choice = None
-        if rch[cur][0] >= self.KEEP_GOING:
+        choice, why = None, ""
+        # a decision sticks until it has walked LOCK m (no flip-flopping),
+        # unless that direction gets fully blocked
+        if self.lock is not None:
+            lh, lx0, ly0, need = self.lock
+            if math.hypot(cx - lx0, cy - ly0) < need and rch[cur][0] > stop:
+                choice, why = cur, self.lock_why
+            else:
+                self.lock = None
+        dead_end = (rch[cur][0] < self.KEEP_GOING and rch[left][0] < self.SWITCH_MIN
+                    and rch[right][0] < self.SWITCH_MIN)
+        if choice is not None:
+            pass
+        elif dead_end and rch[back][0] > stop:
+            choice, why = back, "dead end: U-turn"
+            self.lock, self.lock_why = (back, cx, cy, 1.5), why
+        elif rch[cur][0] >= self.KEEP_GOING:
             choice = cur
         else:
             best_side = max((left, right), key=lambda h: rch[h][0])
@@ -517,6 +539,10 @@ class Planner:
                 choice = back
             elif max(rch[h][0] for h in axes) > stop:
                 choice = max(axes, key=lambda h: rch[h][0])
+            if choice is not None and choice != cur:
+                why = ("turning " + ("left" if abs(wrap(choice - cur - math.pi / 2)) < 0.3 else
+                                     "right" if abs(wrap(choice - cur + math.pi / 2)) < 0.3 else "back"))
+                self.lock, self.lock_why = (choice, cx, cy, 1.0), why
         free4 = [[h, rch[h][0]] for h in axes]
         if choice is None:
             self.out = dict(house=self.house, house_conf=conf, free4=free4, plan=None,
@@ -550,11 +576,20 @@ class Planner:
             if not okp:
                 break
             pts_ = sm
-        path = [[float(px), float(py)] for px, py in pts_]
-        length = float(sum(math.hypot(b[0] - a_[0], b[1] - a_[1]) for a_, b in zip(path[:-1], path[1:])))
+        # keep only the next PLAN_LEN metres: it is re-planned 3 times a second
+        path, length = [[float(pts_[0][0]), float(pts_[0][1])]], 0.0
+        for (ax_, ay_), (bx_, by_) in zip(pts_[:-1], pts_[1:]):
+            ds = math.hypot(bx_ - ax_, by_ - ay_)
+            if length + ds >= self.PLAN_LEN:
+                t = (self.PLAN_LEN - length) / ds if ds > 0 else 0.0
+                path.append([float(ax_ + t * (bx_ - ax_)), float(ay_ + t * (by_ - ay_))])
+                length = self.PLAN_LEN
+                break
+            path.append([float(bx_), float(by_)])
+            length += ds
         self.out = dict(house=self.house, house_conf=conf, free4=free4,
-                        plan=dict(h1=choice, l1=length, h2=None, l2=0.0, path=path),
-                        plan_why="")
+                        plan=dict(h1=choice, l1=length, h2=None, l2=0.0, path=path, why=why),
+                        plan_why=why)
         return self.out
 
 
@@ -710,6 +745,8 @@ def view_info(st, a, use_cam):
         plan_txt = f"{turn_word(pl['h1'], yaw)} {pl['l1']:.1f} m"
         if pl.get("h2") is not None:
             plan_txt += f", then {turn_word(pl['h2'], pl['h1'])} {pl['l2']:.1f} m"
+        if pl.get("why"):
+            plan_txt += f" [{pl['why']}]"
         if st.get("brain_state"):
             plan_txt += f" ({st['brain_state']})"
     return dict(t=now, action=act, merged=d, merged_src=src, merged_side=side_word(side),
@@ -1296,6 +1333,9 @@ class Brain:
             self.prog_t = now
             return 0.0, 0.0, 0.0, "planning...", None
         self.no_plan_since = None
+        if plan.get("why") and plan["why"] != getattr(self, "last_why", ""):
+            say(f"Plan: {plan['why']}")
+        self.last_why = plan.get("why", "")
         yaw = m["yaw"]
         cx, cy = m["x"] - LIDAR_AHEAD * math.cos(yaw), m["y"] - LIDAR_AHEAD * math.sin(yaw)
         lx, ly, more = self.lookahead_point(plan["path"], cx, cy)
