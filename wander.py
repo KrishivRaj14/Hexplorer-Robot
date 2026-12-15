@@ -396,8 +396,8 @@ class Planner:
     direction instead of stopping at the wall."""
 
     RES, HALF = 0.10, 40            # 10 cm squares, 8 m x 8 m
-    HARD, SOFT, WEIGHT = 0.36, 0.80, 4.0
-    REACH, KEEP_GOING, SWITCH_MIN = 4.0, 1.3, 1.2
+    HARD, SOFT, WEIGHT = 0.27, 0.50, 2.0       # fits gaps of ~0.6 m (robot is 0.47 m wide)
+    REACH, KEEP_GOING = 4.0, 1.0
     PLAN_LEN = 2.0                  # m of path kept and drawn (looks further to choose)
 
     def __init__(self):
@@ -426,8 +426,9 @@ class Planner:
             z = complex(math.cos(4 * (yaw + th)), math.sin(4 * (yaw + th)))
             self.hz = z if self.hz is None else 0.8 * self.hz + 0.2 * z
             self.house = math.atan2(self.hz.imag, self.hz.real) / 4
-        if not force and self.out is not None and now - self.last_t < 0.3:
-            return self.out
+        if not force and self.out is not None:
+            self.out.update(house=self.house, house_conf=conf)
+            return self.out                     # the plan stays until it is asked for again
         self.last_t = now
         c, s = math.cos(yaw), math.sin(yaw)
         pts = [np.c_[x + c * obst_lidar[:, 0] - s * obst_lidar[:, 1],
@@ -511,38 +512,15 @@ class Planner:
             return float(p.ravel()[k]), k
         rch = {h: reach(h) for h in axes}
         cur = self.dirn
-        left, right, back = (min(axes, key=lambda h: abs(wrap(h - cur - sg))) for sg in
-                             (math.pi / 2, -math.pi / 2, math.pi))
-        choice, why = None, ""
-        # a decision sticks until it has walked LOCK m (no flip-flopping),
-        # unless that direction gets fully blocked
-        if self.lock is not None:
-            lh, lx0, ly0, need = self.lock
-            if math.hypot(cx - lx0, cy - ly0) < need and rch[cur][0] > stop:
-                choice, why = cur, self.lock_why
-            else:
-                self.lock = None
-        dead_end = (rch[cur][0] < self.KEEP_GOING and rch[left][0] < self.SWITCH_MIN
-                    and rch[right][0] < self.SWITCH_MIN)
-        if choice is not None:
-            pass
-        elif dead_end and rch[back][0] > stop:
-            choice, why = back, "dead end: U-turn"
-            self.lock, self.lock_why = (back, cx, cy, 1.5), why
-        elif rch[cur][0] >= self.KEEP_GOING:
-            choice = cur
+        # simple: keep going if there is room, else the most open other way
+        if rch[cur][0] >= self.KEEP_GOING:
+            choice, why = cur, ""
         else:
-            best_side = max((left, right), key=lambda h: rch[h][0])
-            if rch[best_side][0] >= self.SWITCH_MIN:
-                choice = best_side
-            elif rch[back][0] >= self.SWITCH_MIN:
-                choice = back
-            elif max(rch[h][0] for h in axes) > stop:
-                choice = max(axes, key=lambda h: rch[h][0])
-            if choice is not None and choice != cur:
-                why = ("turning " + ("left" if abs(wrap(choice - cur - math.pi / 2)) < 0.3 else
-                                     "right" if abs(wrap(choice - cur + math.pi / 2)) < 0.3 else "back"))
-                self.lock, self.lock_why = (choice, cx, cy, 1.0), why
+            choice = max((h for h in axes if abs(wrap(h - cur)) > 0.3), key=lambda h: rch[h][0])
+            dd = math.degrees(wrap(choice - cur))
+            why = "turning " + ("back" if abs(dd) > 135 else "left" if dd > 0 else "right")
+            if rch[choice][0] <= stop:
+                choice = None
         free4 = [[h, rch[h][0]] for h in axes]
         if choice is None:
             self.out = dict(house=self.house, house_conf=conf, free4=free4, plan=None,
@@ -587,8 +565,10 @@ class Planner:
                 break
             path.append([float(bx_), float(by_)])
             length += ds
+        self.plan_id = getattr(self, "plan_id", 0) + 1
         self.out = dict(house=self.house, house_conf=conf, free4=free4,
-                        plan=dict(h1=choice, l1=length, h2=None, l2=0.0, path=path, why=why),
+                        plan=dict(h1=choice, l1=length, h2=None, l2=0.0, path=path, why=why,
+                                  id=self.plan_id),
                         plan_why=why)
         return self.out
 
@@ -1134,9 +1114,12 @@ def run_sensor(a):
                 except (BlockingIOError, ValueError):
                     break
             fresh_brain = now - brain_said.get("t", 0) < 1.0
+            ask = fresh_brain and brain_said.get("replan", False) and \
+                brain_said.get("t", 0) > planner.last_t
+            if not fresh_brain and now - planner.last_t > 0.5:
+                ask = True                      # nobody walking (check mode): keep it live
             res.update(planner.update(keep.get("obst4", np.zeros((0, 2))), st["x"], st["y"],
-                                      st["yaw"], mem, a.stop, now,
-                                      force=fresh_brain and brain_said.get("replan", False)))
+                                      st["yaw"], mem, a.stop, now, force=ask))
             res["brain_state"] = brain_said.get("state", "") if fresh_brain else ""
         st.update(res)
         st["lidar_t"] = now
@@ -1287,6 +1270,17 @@ class Brain:
         self.prev_yaw = None
         self.last_seq = -1
         self.blocked = 0
+        self.replan_for = None           # plan id we asked to replace
+        self.sudden_replan = False       # that request was for a camera obstacle
+        self.cam_quiet_until = 0.0       # trusting the new plan round it until then
+
+    @property
+    def replan(self):
+        return self.replan_for is not None
+
+    def ask_replan(self, plan):
+        if self.replan_for is None:
+            self.replan_for = plan.get("id")
 
     def lookahead_point(self, path, cx, cy):
         P = np.asarray(path, dtype=np.float64)
@@ -1333,19 +1327,33 @@ class Brain:
             self.prog_t = now
             return 0.0, 0.0, 0.0, "planning...", None
         self.no_plan_since = None
+        if self.replan_for is not None and plan.get("id") != self.replan_for:
+            self.replan_for = None                       # the new plan has arrived
+            if self.sudden_replan:                       # it goes round what the camera saw
+                self.cam_quiet_until, self.sudden_replan = now + 4.0, False
+                self.wait_since, self.blocked = None, 0
         if plan.get("why") and plan["why"] != getattr(self, "last_why", ""):
             say(f"Plan: {plan['why']}")
         self.last_why = plan.get("why", "")
         yaw = m["yaw"]
         cx, cy = m["x"] - LIDAR_AHEAD * math.cos(yaw), m["y"] - LIDAR_AHEAD * math.sin(yaw)
         lx, ly, more = self.lookahead_point(plan["path"], cx, cy)
+        P = np.asarray(plan["path"])
+        k = int(np.argmin(np.hypot(P[:, 0] - cx, P[:, 1] - cy)))
+        remaining = float(np.hypot(*np.diff(P[k:], axis=0).T).sum()) if k < len(P) - 1 else 0.0
+        if remaining < a.replan_at:
+            self.ask_replan(plan)                        # nearly at the end: plan the next bit
         alpha = wrap(math.atan2(ly - cy, lx - cx) - yaw)
         dist_left = math.hypot(lx - cx, ly - cy)
 
         # something sudden close in front (camera, or LiDAR right in front of
         # the body): no walking forward; wait, the planner then goes round it
         body = m.get("l_front_body")
-        sudden = (src == "camera" and d < a.stop) or (body is not None and body < a.emergency)
+        cam_sudden = src == "camera" and d < a.stop and now > self.cam_quiet_until
+        sudden = cam_sudden or (body is not None and body < a.emergency)
+        if sudden and self.wait_since is not None and now - self.wait_since > a.wait:
+            self.ask_replan(plan)                        # it is on the map now: go round it
+            self.sudden_replan = True
         if new_frame:
             self.blocked = self.blocked + 1 if sudden else 0
         if self.blocked >= 2:
@@ -1578,7 +1586,7 @@ def wander_loop(a, link, send, hold, use_cam, node=None, rclpy=None):
             prev = brain.state
             vx, vy, wz, status, end = brain.step(m, use_cam)
             if hasattr(link, "tell"):
-                link.tell({"state": brain.state, "replan": brain.state == "WAIT"})
+                link.tell({"state": brain.state, "replan": brain.replan})
             if end:
                 reason = end
                 break
@@ -1643,7 +1651,9 @@ def main():
     ap.add_argument("--side-speed", type=float, default=0.06, help="m/s when side-stepping")
     ap.add_argument("--side-max", type=float, default=0.35, help="most it side-steps (m)")
     ap.add_argument("--clear-frames", type=int, default=2)
-    ap.add_argument("--emergency", type=float, default=0.40,
+    ap.add_argument("--replan-at", type=float, default=0.5,
+                    help="m of path left when the next path is planned")
+    ap.add_argument("--emergency", type=float, default=0.30,
                     help="m: stop at once for anything this close ahead (LiDAR)")
     ap.add_argument("--wait", type=float, default=1.5,
                     help="seconds to stand still after a sudden obstacle before re-planning round it")
