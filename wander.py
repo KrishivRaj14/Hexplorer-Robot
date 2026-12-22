@@ -1,66 +1,63 @@
 #!/usr/bin/env python3
-"""wander.py - walk around on its own, turning away from obstacles, using the
-LiDAR and the depth camera together. Ends in damping mode however it ends.
+"""wander.py - explore the floor on its own without bumping into anything,
+using the LiDAR (main sensor) and the depth camera (close, low things).
+Ends lying down in damping mode however it ends (time up, Ctrl+C, error).
 
 Needs, in other terminals:
-  start_fastlio.sh                       (LiDAR + pose)
-  realsense_depth_tcp_publisher.py       (on the Jetson)
-  depth_bridge_receiver.py               (mini PC, RMW cyclone)
+  start_fastlio.sh                       (LiDAR + position, mini PC)
+  realsense_depth_tcp_publisher.py       (camera, on the Jetson)
+  depth_bridge_receiver.py               (camera receiver, mini PC, cyclone)
 
   python3 ~/wander.py --check            # sensors only, the robot does NOT move
-  python3 ~/wander.py --check --stand    # stands up (does NOT walk), sensors at walking height
-  python3 ~/wander.py                    # wander for up to 3 minutes
-  python3 ~/wander.py --minutes 5
+  python3 ~/wander.py --check --stand    # stands up, does NOT walk
+  python3 ~/wander.py                    # explore for up to 5 minutes
+  python3 ~/wander.py --minutes 10
   python3 ~/wander.py --no-camera        # LiDAR only
+Live view: http://192.168.1.10:8080 in the laptop's browser.
 
-Built from the previous owner's obstacle_avoidance.py:
-  * the same idea: one "nearest obstacle ahead" + "which side" from each sensor,
-    merged with HIS rule (average when they agree, trust the camera when it sees
-    something very close, else the LiDAR), then FORWARD / SLOW / TURNING
-  * his depth-camera method (rows 80-300, 0.5-5 m, 10th percentile), widened to
-    8 strips; only strips whose obstacle is inside the robot's path count as
-    "ahead" (the robot is 0.47 m wide, path = +-0.33 m), and the side is where
-    that obstacle sits
-  * after turning, wait for several clear readings before walking again
-  * same lie-down order at the end: 3 -> 1 -> 0
-Changed for safety:
-  * LiDAR points are straightened with the LiDAR's own IMU (gravity) before
-    his height band is applied: the LiDAR is tilted ~12 deg forward, so without
-    this the floor ~2 m ahead counted as an obstacle (closer while bobbing)
-  * junctions: every 25 cm it looks 45-120 deg to each side (every 15 deg);
-    an opening at least 1.5 m deep that leads to new floor (while ahead is explored) is
-    taken
-  * explores: remembers the floor it has walked (0.5 m squares, within 1 m) and every wall
-    it has seen; every metre it finds the route to the nearest floor it has not
-    walked yet (through gaps of 0.6 m or more) and steers toward it, turning
-    toward it when blocked. It draws a map of the whole run in the live view
-    (and saves it to ~/wander_map.png on the robot)
-  * no averaging of camera and LiDAR: the LiDAR decides, the camera only stops
-    the robot for something in the path closer than 0.8 m that the LiDAR
-    does not see (low things below his band)
-  * no sensor data = STOP (his code treated it as "clear"): a short gap makes
-    it stand still and wait up to 2 s, longer than that ends the run
-  * speeds 0.15 m/s and 0.15 rad/s (his script used 0.5 m/s, over the limit)
-  * turning is measured by the LiDAR heading; no blind reversing; if it has
-    turned a full circle and is still blocked, it stops ("boxed in")
-  * stops if it is told to walk but does not move for 10 s (stuck)
-  * ignores only the robot's own outline (behind the LiDAR, 0.64 m wide, plus
-    the first 0.6 m straight ahead) instead of everything within 0.6 m, so
-    walls and furniture right beside the robot are seen
-  * ignores its own network cable: a 0.35 m strip right behind the body is
-    ignored (where the cable drops off), and something only counts in the
-    memory once it stays in the same place in the room while the robot walks
-    20 cm (furniture does, the cable moves with the robot)
-  * remembers LiDAR obstacles for 15 s on the floor (using the Fast-LIO pose),
-    so something that ends up inside the sensors' close blind zone (for
-    example after turning in a tight spot) is still avoided
-  * the body is 86 x 47 cm, so turning in place sweeps a circle of about
-    0.54 m around its centre: it veers gently away from things that close on
-    one side, will not turn if something is inside that circle, and then backs
-    if one side is tight and the other is open it side-steps (linear.y) into
-    the open side until it has room; otherwise it backs up 0.30 m over the
-    ground it has just walked (known clear); after 3 tries it stops ("too
-    tight to turn")
+SENSING (each LiDAR frame, ~7 per second)
+  * LiDAR points are straightened with the LiDAR's own IMU (gravity); the
+    LiDAR is tilted ~12 deg forward, and without this the floor ~2 m ahead
+    looked like an obstacle
+  * obstacle = a point 0.05-1.2 m above the LiDAR (the previous owner's band);
+    the robot's own outline and a 0.35 m strip behind it (the network cable)
+    are ignored
+  * memory: obstacles stay on a 10 cm floor grid for 15 s (Fast-LIO position),
+    so things in the sensors' close blind zone are still known; a square only
+    counts once it stays put while the robot walks 20 cm (the cable never does)
+  * camera: 8 strips across ~85 deg; only strips inside the robot's path
+    count; it only overrides the LiDAR for something closer than 0.8 m that
+    the LiDAR does not see (low things); pictures taken before a turn of more
+    than 10 deg are ignored (the camera is slow, ~2 pictures a second)
+
+WALKING (20 times a second)
+  * walk at 0.15 m/s; slow to 0.10 m/s below 1.2 m; below 0.8 m (two frames
+    in a row): stop and turn
+  * turn toward the side leading to new floor (else the more open side, away
+    from the obstacle) until 1.2 m ahead is clear, at least 20 deg
+  * dead end (less than 1 m free at 45 and 90 deg both sides): one 180 deg
+    U-turn, then walk on
+  * room to turn: nothing within 0.35 m of the body centre (--turn-room); if
+    something is within 0.45 m it first backs up 0.3 m the way it came; if one
+    side is tight and the other open it side-steps; else it stops
+  * sensors missing: stand still up to 2 s, then stop; not moving for 10 s:
+    stop; turned a full circle still blocked: stop
+
+EXPLORING
+  * remembers all floor within 1 m of where it walked (0.5 m squares) and every
+    confirmed obstacle, for the whole run
+  * junctions: every 10 cm it looks 60-120 deg to each side (every 15 deg, a
+    strip the robot's width); a direction that sees >= 2 m into new floor,
+    while ahead is already explored, is taken
+  * every 1 m (or 5 s) it finds the route (25 cm squares, through gaps of
+    ~0.6 m) to a spot of new floor >= 2 m away, preferring spots in front, and
+    keeps that target until reached; it steers toward it while walking and
+    turns on the spot to face it if it is far to the side (only after walking
+    1 m since the last turn, and only with room for its corners)
+  * map of the whole run in the live view, saved to ~/wander_map.png
+
+Two processes: a helper (cyclonedds) reads the sensors, keeps the memory,
+explores and serves the live view; this process (fastrtps) drives the robot.
 """
 import argparse
 import json
