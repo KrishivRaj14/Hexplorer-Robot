@@ -15,6 +15,8 @@ Every LiDAR frame (the last ~0.5 s of points, straightened with the IMU):
        * a body at chest height (0.9-1.4 m): at least 0.2 m wide (not a pole)
        * on its own: no other blob within 0.3 m (not part of a wall/shelf)
      No movement needed - someone standing still counts too.
+  This is done in three layers: everything, above 0.55 m, and above ~1 m, so a
+  rug, couch, table or plant touching the person does not hide them.
   Close up the LiDAR cannot see all of a person: it looks up 52 deg but is
   tilted ~12 deg forward, so ahead only ~40 deg (at 1 m: up to the waist, at
   0.5 m: the knees). There it accepts, up to the height it can see:
@@ -111,7 +113,7 @@ class Follow:
             near = [q for q in self.who if math.hypot(q[0] - c["x"], q[1] - c["y"]) < 0.8]
             if near:
                 near[0][:] = [c["x"], c["y"], now, now]
-            elif c["why"] == "person-shaped":
+            elif c["why"].startswith("person-shaped"):
                 self.who.append([c["x"], c["y"], now, now])
         for q in self.who:
             if q[3] == now or math.hypot(q[0], q[1]) > 1.8:
@@ -128,18 +130,20 @@ class Follow:
         return cands
 
 
-def detect_people(p, lidar_h, up=None):
+def detect_people(p, lidar_h, up=None, h_lo=H_LO, alone=ALONE, cell=CELL):
     """p: (N, 3) LEVEL points in the LiDAR frame (x ahead, y left), z = height
     ABOVE THE FLOOR. lidar_h: LiDAR height above the floor. up: view_limit().
+    h_lo: only look at points above this height; alone: free space needed around.
     Returns (candidates, rejected): dicts with x, y, dist, bearing (deg, +left),
     width, length, top, why."""
     r = np.hypot(p[:, 0], p[:, 1])
-    own = (np.abs(p[:, 1]) < SELF_HALF_WIDTH + 0.05) & (p[:, 0] > -SELF_BACK - 0.4) & (p[:, 0] < 0.25)
-    k = (p[:, 2] > H_LO) & (p[:, 2] < H_HI) & (r > R_MIN) & (r < R_MAX) & ~own
+    own = (np.abs(p[:, 1]) < SELF_HALF_WIDTH + 0.05) & (p[:, 0] < 0.25) & (
+        (p[:, 0] > -SELF_BACK) | ((p[:, 0] > -SELF_BACK - 0.4) & (p[:, 2] < 0.6)))      # itself; the cable (low)
+    k = (p[:, 2] > h_lo) & (p[:, 2] < H_HI) & (r > R_MIN) & (r < R_MAX) & ~own
     q = p[k]
     if not len(q):
         return [], []
-    ij = np.floor(q[:, :2] / CELL).astype(np.int64)
+    ij = np.floor(q[:, :2] / cell).astype(np.int64)
     cells = {}
     for n, (i, j) in enumerate(map(tuple, ij)):
         cells.setdefault((i, j), []).append(n)
@@ -149,12 +153,12 @@ def detect_people(p, lidar_h, up=None):
     for g, grp in enumerate(groups):
         for c in grp:
             owner[c] = g
-    reach = int(math.ceil(ALONE / CELL))
+    reach = int(round(alone / cell))
     cands, rej, legs = [], [], []
     for g, grp in enumerate(groups):
         idx = np.concatenate([cells[c] for c in grp])
         pts = q[idx]
-        cxy = (np.array(grp, dtype=np.float64) + 0.5) * CELL
+        cxy = (np.array(grp, dtype=np.float64) + 0.5) * cell
         # size seen from above: along / across its main direction
         ctr = cxy.mean(axis=0)
         if len(cxy) >= 3:
@@ -164,8 +168,8 @@ def detect_people(p, lidar_h, up=None):
             ax = np.array([1.0, 0.0])
         along = (cxy - ctr) @ ax
         across = (cxy - ctr) @ np.array([-ax[1], ax[0]])
-        length = float(np.ptp(along)) + CELL
-        width = float(np.ptp(across)) + CELL
+        length = float(np.ptp(along)) + cell
+        width = float(np.ptp(across)) + cell
         dist = float(np.hypot(*ctr))
         info = dict(x=float(ctr[0]), y=float(ctr[1]), dist=dist,
                     bearing=float(math.degrees(math.atan2(ctr[1], ctr[0]))),
@@ -173,14 +177,14 @@ def detect_people(p, lidar_h, up=None):
         updeg = UP_DEG if up is None else float(up[int((info["bearing"] + 180) // 5) % 72])
         see_up_to = lidar_h + (dist - 0.10) * math.tan(math.radians(min(updeg, 80)))
         # close up: could this be one leg? (a thin column going on out of view)
-        if see_up_to < 1.15 and dist < 1.6:
+        if h_lo == H_LO and see_up_to < 1.15 and dist < 1.6:
             real = max(np.percentile(pts[:, 0], 95) - np.percentile(pts[:, 0], 5),
                        np.percentile(pts[:, 1], 95) - np.percentile(pts[:, 1], 5))
             low = pts[:, 2].min()
             if 0.05 <= real <= 0.30 and len(pts) >= 8 and info["top"] > see_up_to - 0.20 and low < see_up_to - 0.25:
                 legs.append(info)
                 continue
-        if length > 2.0 or len(grp) > 150:
+        if length > 2.0 or len(grp) * cell * cell > 1.5:
             continue                                     # walls, shelves: not worth listing
         if width > WIDTH_MAX + 0.05 or length > LENGTH_MAX + 0.05:
             info["why"] = f"too big ({width:.2f} x {length:.2f} m)"
@@ -201,7 +205,9 @@ def detect_people(p, lidar_h, up=None):
             continue
         # a column: points in most 0.2 m height slices from 0.3 m to its top
         hi = min(top, see_up_to)
-        edges = np.arange(0.3, max(hi - 0.1, 0.5), 0.2)
+        if h_lo > H_LO and hi < h_lo + 0.35:
+            continue                                     # sees too little of it above this height
+        edges = np.arange(max(0.3, h_lo + 0.05), max(hi - 0.1, 0.5), 0.2)
         if len(edges) >= 2:
             hit = np.histogram(pts[:, 2], bins=np.r_[edges, hi])[0] > 0
             fill = float(hit.mean())
@@ -215,8 +221,8 @@ def detect_people(p, lidar_h, up=None):
         # stand or a lamp is only a thin pole there
         chest = pts[(pts[:, 2] > 0.9) & (pts[:, 2] < min(1.4, hi))]
         if hi > 1.1 and len(chest) >= 3:
-            cw = float(np.ptp((chest[:, :2] - ctr) @ np.array([-ax[1], ax[0]])))
-            cl = float(np.ptp((chest[:, :2] - ctr) @ ax))
+            cw = float(np.ptp(np.percentile((chest[:, :2] - ctr) @ np.array([-ax[1], ax[0]]), [3, 97])))
+            cl = float(np.ptp(np.percentile((chest[:, :2] - ctr) @ ax, [3, 97])))
             if max(cw, cl) < 0.18:
                 info["why"] = f"only {max(cw, cl):.2f} m wide at chest height (a pole?)"
                 rej.append(info)
@@ -225,6 +231,14 @@ def detect_people(p, lidar_h, up=None):
             info["why"] = "nothing at chest height"
             rej.append(info)
             continue
+        # a piece of wall, door frame or curtain: flat like a board
+        if len(pts) >= 10:
+            xy = pts[:, :2] - pts[:, :2].mean(axis=0)
+            thick = float(np.sqrt(max(np.linalg.eigvalsh(np.cov(xy.T))[0], 0)))
+            if thick < 0.022:
+                info["why"] = "flat (a piece of wall, door frame, curtain?)"
+                rej.append(info)
+                continue
         # on its own: no other blob within ALONE
         mine = set(grp)
         touching = False
@@ -240,7 +254,7 @@ def detect_people(p, lidar_h, up=None):
             if touching:
                 break
         if touching:
-            info["why"] = f"something else within {ALONE:.1f} m (part of a wall/furniture?)"
+            info["why"] = f"something else within {alone:.1f} m (part of a wall/furniture?)"
             rej.append(info)
             continue
         info["why"] = "close, head not visible" if not head_seen else "person-shaped"
@@ -264,6 +278,25 @@ def detect_people(p, lidar_h, up=None):
     cands.sort(key=lambda d: d["dist"])
     rej.sort(key=lambda d: d["dist"])
     return cands, rej
+
+
+def find_people(frames, lidar_h, up=None):
+    """frames: the last LiDAR frames (level points, height above the floor).
+    Looks in layers: everything; above knee height (rug, low things and the
+    cable drop away); above the waist (couch, chair, table, plant drop away)."""
+    cands, rej = [], []
+    for n, h_lo, alone, cell in ((5, H_LO, ALONE, CELL), (2, H_LO, ALONE, CELL), (5, 0.55, 0.2, CELL),
+                                 (5, 0.9, 0.0, 0.06), (5, 1.05, 0.0, 0.06)):
+        c, r = detect_people(np.vstack(frames[-n:]), lidar_h, up, h_lo, alone, cell)
+        for q in c:
+            if h_lo > H_LO:
+                q["why"] += f" (looking above {h_lo:.2f} m)"
+            if not any(math.hypot(q["x"] - o["x"], q["y"] - o["y"]) < 0.45 for o in cands):
+                cands.append(q)
+        if n == 5 and h_lo == H_LO:
+            rej = r
+    rej = [q for q in rej if not any(math.hypot(q["x"] - o["x"], q["y"] - o["y"]) < 0.45 for o in cands)]
+    return sorted(cands, key=lambda d: d["dist"]), rej
 
 
 # ---------------------------------------------------------------- picture
@@ -515,6 +548,9 @@ def main():
             buf = buf @ R.T.astype(np.float32)
         frames.append(buf)
         del frames[:-5]                                     # ~0.5 s of points
+        if now - st.get("looked", 0) < 0.25:                # 4 times a second is plenty
+            return
+        st["looked"] = now
         p = np.vstack(frames)
         r = np.hypot(p[:, 0], p[:, 1])
         coef, why = fit_floor(p[(r < 3.5) & (r > 0.4)], rng)
@@ -528,9 +564,20 @@ def main():
         a, b, c = st["coef"]
         h = p[:, 2] - (a * p[:, 0] + b * p[:, 1] + c)
         pl = np.c_[p[:, :2], h]
-        cands, rej = detect_people(pl, -c, view_limit(R) if R is not None else None)
+        cuts = np.cumsum([len(f_) for f_ in frames])[:-1]
+        cands, rej = find_people(np.split(pl, cuts), -c, view_limit(R) if R is not None else None)
         cands = follow.update(pl, cands, now)
         cands, rej = [c_ for c_ in cands if c_["dist"] <= NEAR], [c_ for c_ in rej if c_["dist"] <= NEAR]
+        if now - st.get("saved", 0) > 2:                     # the last picture of everything, to look into a problem
+            st["saved"] = now
+            q_ = np.hypot(pl[:, 0], pl[:, 1]) < 5
+            try:
+                np.savez_compressed("/tmp/people_last_.npz", p=pl[q_].astype(np.float32), cuts=np.cumsum(
+                    [int(v.sum()) for v in np.split(q_, cuts)])[:-1], h=-c,
+                    up=view_limit(R) if R is not None else np.zeros(0), cam=st.get("cam", np.zeros(0)))
+                os.replace("/tmp/people_last_.npz", "/tmp/people_last.npz")
+            except OSError:
+                pass
         light = st.get("light")
         sure, maybe, no = decide.update(cands, rej, st.get("boxes"), st.get("cam_n", 0),
                                         light is None or light >= DARK, pl)

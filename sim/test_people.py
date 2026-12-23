@@ -29,6 +29,35 @@ for LH in (.45,.25):
         for k,o in lst.items():
             c,r=pc.detect_people(scan(o,LH),LH,pc.view_limit(R)); ok=bool(c)==want; bad+=not ok
             print(("ok   " if ok else "WRONG"),f"{k:32s}","; ".join(f"PERSON {q['dist']:.1f} m top {q['top']:.2f} {q['why']}" for q in c) or "nobody", "" if ok else [q["why"] for q in r][:4])
+# harder, like a real room: several LiDAR frames, moving people, furniture, rug
+def frames(make,LH,n=5,dt=.1,rug=0.):
+    out=[]
+    for k in range(n):
+        g=rng.uniform(-4,4,(3000,2)); fl=np.c_[g,rng.random(3000)*.02+rug*np.exp(-((g[:,0]-1)**2+g[:,1]**2)/2)]
+        o=[fl]+make(k*dt); P=scan(o,LH); out.append(P[rng.random(len(P))<.35])
+    return out
+def walk(x,y,vx,vy): return lambda t:[person(x+vx*t,y+vy*t,f=math.atan2(vy,vx))]
+couch=lambda x,y:bx(x,y-1,x+.9,y+1,0,.8,8000)
+hard={"walking past 1 m left, 1.2 m/s":walk(-.3,1,1.2,0),"walking past 1 m right":walk(.3,-1,-1.2,0),"walking past in front 1.5 m":walk(1.5,-.3,0,1.2),"walking behind 1.3 m":walk(-1.5,-.3,0,1.),
+ "standing behind, 1 m from LiDAR":lambda t:[person(-1.05,.1)],"standing behind, 1.5 m":lambda t:[person(-1.5,0)],
+ "standing left 1 m":lambda t:[person(0,1.)],"standing right 1 m":lambda t:[person(-.3,-1.)],
+ "against a couch (left)":lambda t:[person(.2,1.),couch(-.3,2.2)],"touching a couch in front":lambda t:[person(1.45,0),couch(1.6,0)],
+ "next to a plant":lambda t:[person(.2,1.5),cyl(.5,2.,.25,0,1.,1500)],"0.2 m from a wall":lambda t:[person(0,1.2),bx(-3,1.55,3,1.65,0,2.4,9000)],"on a thick rug":lambda t:[person(1.2,0)]}
+empty={"room: walls, couch, table, chair, plant":lambda t:[bx(-3,2,3,2.1,0,2.4,9000),bx(-3,-2.1,3,-2,0,2.4,9000),bx(3,-2,3.1,2,0,2.4,6000),couch(1.6,.8),table(.8,-1.6),chair(-1.6,1.),cyl(2.6,-1.6,.25,0,1.,1500)],
+ "door frame and curtain":lambda t:[bx(1.5,-.5,1.6,-.4,0,2.1),bx(1.5,.5,1.6,.6,0,2.1),bx(-1,1.5,-.3,1.55,0,2.3)],"cable behind":lambda t:[np.c_[-.8-rng.random(400)*2,.1*np.sin(np.arange(400)*.02),.1+.15*rng.random(400)]],
+ "cable + coat stand":lambda t:[cyl(-1.5,.5,.03,0,1.6),cyl(-1.5,.5,.25,1.5,1.8)]}
+find=getattr(pc,"find_people",None)
+for LH in (.45,.25):
+    n=0
+    for lst,want in ((hard,True),(empty,False)):
+        for k,o in lst.items():
+            hit=0
+            for rep in range(5):
+                fr=frames(o,LH,rug=.12 if "rug" in k else 0.)
+                c=find(fr,LH,pc.view_limit(R))[0] if find else pc.detect_people(np.vstack(fr),LH,pc.view_limit(R))[0]
+                hit+=bool(c)
+            ok=hit>=4 if want else hit==0; n+=not ok; bad+=not ok
+            print(("ok   " if ok else "WRONG"),f"LiDAR {LH}: {k:42s} person in {hit}/5", "" if ok or want else [(round(q["x"],1),round(q["y"],1),q["why"]) for q in c][:3])
 # walking up from 3 m to 0.5 m
 f=pc.Follow(); miss=0
 for n,d in enumerate(np.arange(3,.5,-.05)):
