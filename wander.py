@@ -30,40 +30,34 @@ SENSING (each LiDAR frame, ~7 per second)
     the LiDAR does not see (low things); pictures taken before a turn of more
     than 10 deg are ignored (the camera is slow, ~2 pictures a second)
 
-THE RULES (every move follows these)
-  1. Safe: it only moves into space it knows is clear - walking: its path
-     (body width + 10 cm) free for 0.8 m; turning: the body's real outline
-     touches nothing over the whole turn; backing up: floor behind known clear.
-  2. Turn as little as needed: when blocked it looks all the way round (every
-     5 deg) and takes the smallest turn after which its path is free (1.7 m,
-     else 1.2 m). No fixed "at least 20 deg", no turning on until it looks
-     clear.
-  3. Prefer new floor: a bigger turn is worth it if it leads to new floor.
-  4. Don't go back: no turning back toward a spot where it just got blocked
-     (while within 1.5 m of it), not for obstacles, junctions or exploring.
-  5. No zig-zag: turning the opposite way of the last turn within 1 m costs
-     extra.
-  6. One exact turn: turn to the chosen angle, stop there, check the way is
-     clear, walk. Not clear after all: decide again from there (no spinning
-     on). Over 420 deg of turning without walking 0.3 m: stop.
-  7. No heading is free: walk on to a spot with room, step sideways, back up,
-     U-turn - in that order - then stop.
-
 WALKING (20 times a second)
   * walk at 0.18 m/s; slow to 0.12 m/s below 1.2 m; below 0.8 m (two frames
-    in a row): stop and choose a heading by the rules
+    in a row): stop and turn
+  * turn toward the side leading to new floor (else the more open side, away
+    from the obstacle) only until 1.2 m ahead is clear (at least 20 deg), then
+    walk and decide from there
   * something comes too close WHILE turning: if the way it points now is free,
-    walk up to 0.6 m on to where there is room, else back up if clear behind,
-    then decide again
+    walk up to 0.6 m on to where there is room, then decide again (no stop)
+  * dead end (less than 1 m free at 45 and 90 deg both sides): one 180 deg
+    U-turn, then walk on
+  * room to turn: nothing within 0.35 m of the body centre (--turn-room); if
+    something is within 0.45 m it first backs up 0.3 m the way it came; if too
+    tight but there is room ahead, it walks up to 0.4 m further to a spot with
+    room, then turns; if one side is tight and the other open it side-steps;
+    else it stops
+  * wide turn: about to turn toward new floor but a corner is in the way
+    (that way blocked within 1.5 m, clear from a spot 35 cm further out): turn
+    only to 30 deg short of it, walk until 35 cm out, then turn onto it. Same if
+    it gets blocked (0.3 m or more away) soon after turning that way (max 2x)
   * sensors missing: stand still up to 2 s, then stop; not moving for 10 s:
-    stop
+    stop; turned a full circle still blocked: stop
 
 EXPLORING
   * remembers all floor within 1 m of where it walked (0.5 m squares) and every
     confirmed obstacle, for the whole run
   * junctions: every 10 cm it looks 60-120 deg to each side (every 15 deg, a
     strip the robot's width); a direction that sees >= 2 m into new floor,
-    while ahead is already explored, is taken (if it can turn there, rule 1)
+    while ahead is already explored, is taken
   * every 1 m (or 5 s) it finds the route (25 cm squares, through gaps of
     ~0.6 m) to a spot of new floor >= 2 m away, preferring spots in front, and
     keeps that target until reached; it steers toward it while walking and
@@ -94,6 +88,7 @@ LIDAR_AHEAD = 0.30                # LiDAR is 0.30 m ahead of the body centre (re
 # really sweep ~0.49 m; the default 0.25 m (set with --turn-room) means it
 # practically always just turns, like the previous owner's code.
 TURN_RADIUS = 0.35
+SWING_SHIFT = 0.35               # swing wide: how far to the side it shifts
 # Self-mask: where the robot's own body can show up, in LiDAR coordinates.
 # Body is behind the LiDAR (centre 0.30 m back, 0.43 m half-length) and 0.47 m
 # wide; ahead of the LiDAR we keep ignoring the first --xmin metres as before.
@@ -306,50 +301,6 @@ class ObstacleMemory:
         d = float(rx[inp].min())
         my = float(ry[inp][rx[inp] < d + 0.3].mean())
         return d, (1 if my > 0.1 else -1 if my < -0.1 else 0)
-
-    def turn_reach(self, x, y, yaw, max_deg=180, margin=0.03):
-        """How far (deg) it can turn on the spot to the left / right before the
-        body (its real rectangle + margin) would touch something remembered.
-        x, y = LiDAR position. Things already inside the body outline are ignored."""
-        if not self.cells:
-            return float(max_deg), float(max_deg)
-        cx, cy = x - LIDAR_AHEAD * math.cos(yaw), y - LIDAR_AHEAD * math.sin(yaw)
-        k = np.array(list(self.cells.keys()), dtype=np.float64)
-        wx, wy = (k[:, 0] + 0.5) * self.cell - cx, (k[:, 1] + 0.5) * self.cell - cy
-        near = np.hypot(wx, wy) < math.hypot(ROBOT_HALF_LENGTH, ROBOT_HALF_WIDTH) + margin + 0.08
-        wx, wy = wx[near], wy[near]
-        hl, hw = ROBOT_HALF_LENGTH + margin, ROBOT_HALF_WIDTH + margin
-        def hits(h):
-            c, s_ = math.cos(h), math.sin(h)
-            rx, ry = c * wx + s_ * wy, -s_ * wx + c * wy
-            return (np.abs(rx) < hl) & (np.abs(ry) < hw)
-        if not len(wx):
-            return float(max_deg), float(max_deg)
-        inside0 = hits(yaw)
-        out = []
-        for sg in (1, -1):
-            reach = float(max_deg)
-            for dg in range(5, max_deg + 1, 5):
-                if (hits(yaw + sg * math.radians(dg)) & ~inside0).sum() >= 2:
-                    reach = float(dg - 5)
-                    break
-            out.append(reach)
-        return out[0], out[1]
-
-    def back_free(self, x, y, yaw):
-        """Free distance behind the body's rear end, in a strip as wide as the
-        body (x, y = LiDAR position). 9.0 = nothing remembered behind."""
-        if not self.cells:
-            return 9.0
-        cx, cy = x - LIDAR_AHEAD * math.cos(yaw), y - LIDAR_AHEAD * math.sin(yaw)
-        k = np.array(list(self.cells.keys()), dtype=np.float64)
-        wx, wy = (k[:, 0] + 0.5) * self.cell - cx, (k[:, 1] + 0.5) * self.cell - cy
-        c, s = math.cos(yaw), math.sin(yaw)
-        rx, ry = c * wx + s * wy, -s * wx + c * wy
-        sel = (rx < -ROBOT_HALF_LENGTH + 0.05) & (np.abs(ry) < ROBOT_HALF_WIDTH + 0.08)
-        if not sel.any():
-            return 9.0
-        return float(-rx[sel].max() - ROBOT_HALF_LENGTH)
 
     def turn_blocked(self, x, y, yaw):
         """Remembered obstacles inside the circle the body sweeps when turning in
@@ -829,7 +780,7 @@ class Explorer:
         for deg in self.DIRS:
             h = yaw + math.radians(deg)
             u, v = math.cos(h), math.sin(h)
-            free = wide = 4.0
+            free = wide = lane_l = lane_r = 4.0
             if len(pw):
                 dx, dy = pw[:, 0] - cx, pw[:, 1] - cy
                 fwd, lat = u * dx + v * dy, -v * dx + u * dy
@@ -840,6 +791,15 @@ class Explorer:
                 selw = fwd[(fwd > 0.05) & (np.abs(lat) < PATH_HALF)]     # as wide as its walking path
                 if len(selw) >= 3:
                     wide = float(min(4.0, np.partition(selw, 2)[2]))
+                # the same direction, but from a spot SWING_SHIFT to its left / right
+                hw = ROBOT_HALF_WIDTH + 0.05
+                for sg in (1, -1):
+                    sl = fwd[(fwd > 0.05) & (np.abs(lat - sg * SWING_SHIFT) < hw)]
+                    if len(sl) >= 3:
+                        if sg > 0:
+                            lane_l = float(min(4.0, np.partition(sl, 2)[2]))
+                        else:
+                            lane_r = float(min(4.0, np.partition(sl, 2)[2]))
             # how much of the floor that way (up to 3 m, within free) is new
             n = new = 0
             for dist in np.arange(0.75, min(free, 3.0) + 1e-6, 0.25):
@@ -848,25 +808,14 @@ class Explorer:
                     n += 1
                     if (int(math.floor(px / self.VCELL)), int(math.floor(py / self.VCELL))) not in self.visited:
                         new += 1
-            rays.append([deg, free - LIDAR_AHEAD, (new / n) if n else 0.0, wide - LIDAR_AHEAD])
-        # fine rays, every 5 deg: how far it could walk (its walking-path width)
-        # after turning on the spot to that heading - to turn just enough
-        fine = []
-        if len(pw):
-            dx, dy = pw[:, 0] - cx, pw[:, 1] - cy
-            for deg in range(-180, 180, 5):
-                h = yaw + math.radians(deg)
-                u, v = math.cos(h), math.sin(h)
-                fwd, lat = u * dx + v * dy, -v * dx + u * dy
-                sel = fwd[(fwd > 0.05) & (np.abs(lat) < PATH_HALF)]
-                free = float(min(4.0, np.partition(sel, 2)[2])) if len(sel) >= 3 else 4.0
-                fine.append([deg, round(free - LIDAR_AHEAD, 2)])
+            rays.append([deg, free - LIDAR_AHEAD, (new / n) if n else 0.0, wide - LIDAR_AHEAD,
+                         lane_l - LIDAR_AHEAD, lane_r - LIDAR_AHEAD])
         now = time.time()
         if (self.hint_xy is None or math.hypot(cx - self.hint_xy[0], cy - self.hint_xy[1]) > 1.0
                 or now - self.hint_t > 5.0):
             self.hint_xy, self.hint_t = (cx, cy), now
             self.find_new_floor(cx, cy, pw, yaw)
-        return dict(rays=rays, fine=fine, n_visited=len(self.visited), hint=self.hint,
+        return dict(rays=rays, n_visited=len(self.visited), hint=self.hint,
                     route=self.route[:12])
 
     def find_new_floor(self, cx, cy, pw, yaw=0.0):
@@ -1102,8 +1051,12 @@ def run_sensor(a):
             res["room_l"], res["room_r"] = mem.turn_blocked_sides(st["x"], st["y"], st["yaw"], 0.25)
             res["creep"] = (mem.creep_room(st["x"], st["y"], st["yaw"])
                             if res["tb"] >= 2 else None)
-            res["back_free"] = mem.back_free(st["x"], st["y"], st["yaw"])
-            res["reach_l"], res["reach_r"] = mem.turn_reach(st["x"], st["y"], st["yaw"])
+            # swing wide check: how far is it free straight ahead from a spot
+            # 0.35 m to the left / right of here (None = nothing in the way)
+            for nm, sg in (("shift_l", 1), ("shift_r", -1)):
+                px = st["x"] - sg * SWING_SHIFT * math.sin(st["yaw"])
+                py = st["y"] + sg * SWING_SHIFT * math.cos(st["yaw"])
+                res[nm] = mem.front(px, py, st["yaw"])[0]
             # real room to spin: the body's corners sweep ~0.49 m around its centre
             ccx = st["x"] - LIDAR_AHEAD * math.cos(st["yaw"])
             ccy = st["y"] - LIDAR_AHEAD * math.sin(st["yaw"])
@@ -1248,10 +1201,10 @@ class Brain:
         self.junc_xy = None              # where it last checked for side openings
         self.junction_turn = False
         self.check_xy = None             # where it last looked for new floor
-        self.exact, self.exact_wait = False, 0       # turning "just enough" to a set angle
-        self.blocked_at = []          # (x, y, heading) where it was blocked: do not turn back there
-        self.last_turn = 0            # +1 left / -1 right: the last turn (no zig-zag)
-        self.spin_deg, self.spin_xy = 0.0, None    # turning since it last walked 0.3 m
+        # swing wide: the way to new floor it turned to (world heading), where that
+        # turn ended, and how often it swung wide for it; swing = which step it is on
+        self.goal_h, self.goal_xy, self.goal_tries = None, None, 0
+        self.swing, self.swing_from, self.swing_dir = None, None, 0
 
     def side_scores(self, m):
         """Exploring: how good the left and right look (open AND not walked yet).
@@ -1281,86 +1234,40 @@ class Brain:
         r_ = rays.get(k)
         return r_[1] if r_ is not None else None
 
-    def toward_blocked(self, m, rel_deg):
-        """Would heading rel_deg (from now) point back at a spot where it got
-        blocked, while it is still within 1.5 m of there?"""
-        h = m["yaw"] + math.radians(rel_deg)
-        for bx, by, bh in self.blocked_at:
-            if math.hypot(m["x"] - bx, m["y"] - by) < 1.5:
-                to_spot = math.atan2(by - m["y"], bx - m["x"])
-                if abs(wrap(h - bh)) < math.radians(60) or (
-                        math.hypot(m["x"] - bx, m["y"] - by) > 0.3 and abs(wrap(h - to_spot)) < math.radians(50)):
-                    return True
-        return False
+    def set_goal(self, m, rel_deg):
+        """It is turning toward new floor: remember that way, to swing wide for it."""
+        self.goal_h = wrap(m["yaw"] + math.radians(rel_deg))
+        self.goal_xy, self.goal_tries = None, 0
 
-    def best_heading(self, m, need_free):
-        """THE turn decision. Every 5 deg all the way round, a heading counts only if
-          * its walking path is free for need_free m (and 5 deg further on too),
-          * the body can turn there on the spot without touching anything;
-        among those it takes the cheapest:
-          * turn as little as possible           (1 point per 90 deg)
-          * prefer new floor                     (-0.6 x share of new floor that way)
-          * not back where it just got blocked   (+1.0)
-          * no zig-zag: not the opposite way of the last turn within 1 m (+0.3)
-        Returns (deg, cost) or None."""
-        fine = {f[0]: f[1] for f in (m.get("fine") or [])}
-        if not fine:
-            return None
-        nov = {r_[0]: r_[2] for r_ in (m.get("rays") or [])}
-        rl, rr = m.get("reach_l", 180.0), m.get("reach_r", 180.0)
-        since = (math.hypot(m["x"] - self.explore_from[0], m["y"] - self.explore_from[1])
-                 if self.explore_from is not None else 9.0)
-        best = None
-        for ang, free in fine.items():
-            if abs(ang) < 10 or free < need_free:
-                continue
-            nxt = fine.get(ang + (5 if ang > 0 else -5))
-            if nxt is not None and nxt < need_free:
-                continue                                   # on the edge of an obstacle
-            if abs(ang) > (rl if ang > 0 else rr):
-                continue                                   # body would touch something turning there
-            k = int(round(ang / 15.0)) * 15
-            n = nov.get(180 if k == -180 else k, 0.0)
-            cost = abs(ang) / 90.0 - 0.6 * n
-            if self.toward_blocked(m, ang):
-                cost += 1.0
-            if self.last_turn and (1 if ang > 0 else -1) != self.last_turn and since < 1.0:
-                cost += 0.3
-            if best is None or cost < best[1]:
-                best = (float(ang), cost)
-        return best
+    def ray(self, m, rel_deg):
+        rays = {r_[0]: r_ for r_ in (m.get("rays") or [])}
+        k = int(round(rel_deg / 15.0)) * 15
+        k = ((k + 180) % 360) - 180
+        return rays.get(180 if k == -180 else k)
 
-    def can_face(self, m, ang, need_free):
-        """Is heading ang (deg from now) free for need_free m, and can the body
-        turn there without touching anything?"""
-        fine = {f[0]: f[1] for f in (m.get("fine") or [])}
-        k = int(round(ang / 5.0)) * 5
-        k = 180 if k == -180 else k
-        if fine.get(k, 0.0) < need_free:
-            return False
-        return abs(k) <= (m.get("reach_l", 180.0) if k > 0 else m.get("reach_r", 180.0))
+    def wide_turn_side(self, m, rel):
+        """About to turn rel deg toward new floor. If that way is blocked close by
+        (a corner) but clear from a spot 35 cm further out, return the side to
+        swing to (+1 left / -1 right of the new heading), else 0."""
+        r_ = self.ray(m, rel)
+        if r_ is None or len(r_) < 6 or r_[1] >= 1.5:
+            return 0                                   # clear enough: plain turn
+        sd = -1 if rel > 0 else 1                      # turning left -> swing out to the right
+        lane = r_[4] if sd > 0 else r_[5]
+        if lane >= 1.5 and (self.ray_free(m, rel + sd * 30) or 0.0) >= 1.0:
+            return sd
+        return 0
 
-    def start_exact(self, m, ang, why):
-        self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
-        self.turn_dir = 1 if ang > 0 else -1
-        self.turn_target, self.exact, self.exact_wait = abs(ang), True, 0
-        self.uturn, self.junction_turn, self.blocked = False, False, 0
-        say(f"{why}: turning {abs(ang):.0f} deg {'left' if ang > 0 else 'right'} (just enough, way free there)")
+    def start_swing(self, m, sd, why):
+        """Turn to 30 deg off the new-floor heading (to side sd), walk until 35 cm
+        out, turn back to the new floor."""
+        rel_out = math.degrees(wrap(self.goal_h + sd * math.radians(30) - m["yaw"]))
+        self.swing, self.swing_dir = "out", sd
+        self.start_turn(m, 1 if rel_out > 0 else -1, abs(rel_out))
+        self.blocked = 0
+        say(f"{why}: taking a wide turn (to {abs(rel_out):.0f} deg {'left' if rel_out > 0 else 'right'}, "
+            f"ahead 35 cm, then onto the new floor)")
         return 0.0, 0.0, 0.0, "stopping", None
-
-    def just_enough(self, m, direction, need_free):
-        """Smallest turn (deg) toward direction after which the way ahead is free
-        for need_free m (and still 5 deg further, so it is not on the edge).
-        None if there is none up to 150 deg."""
-        fine = {f[0]: f[1] for f in (m.get("fine") or [])}
-        if not fine:
-            return None
-        reach = m.get("reach_l" if direction > 0 else "reach_r", 150.0)
-        for k in range(10, int(min(150, reach)) + 1, 5):
-            a1, a2 = fine.get(direction * k), fine.get(direction * (k + 5))
-            if a1 is not None and a1 >= need_free and (a2 is None or a2 >= need_free):
-                return float(k)
-        return None
 
     def start_turn(self, m, direction, target, junction=True):
         self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
@@ -1375,7 +1282,9 @@ class Brain:
             side_free = max((rays[dg][1] for dg in ((45, 90) if want > 0 else (-45, -90)) if dg in rays),
                             default=9.0)
             if side_free >= 0.8:
+                # remember that way, to swing wide around a corner if needed
                 self.turn_target = None
+                self.set_goal(m, math.degrees(err))
                 return want
         sc = self.side_scores(m) if m.get("rays") else {}
         l, r = sc.get(1), sc.get(-1)
@@ -1419,30 +1328,19 @@ class Brain:
         self.last_seq = m["seq"]
 
         if self.state == "FORWARD":
+            if self.goal_xy is not None and math.hypot(m["x"] - self.goal_xy[0],
+                                                       m["y"] - self.goal_xy[1]) > 1.5:
+                self.goal_h = self.goal_xy = None          # made it into the new area
             if new_frame:
                 self.blocked = self.blocked + 1 if d < a.stop else 0
             if self.fwd_start is None:
                 self.fwd_start = (m["x"], m["y"])
-            if self.spin_xy is None or math.hypot(m["x"] - self.spin_xy[0], m["y"] - self.spin_xy[1]) > 0.3:
-                self.spin_xy, self.spin_deg = (m["x"], m["y"]), 0.0
             if self.blocked >= 2:
                 self.prog_t = now
-                self.blocked_at = [b for b in self.blocked_at
-                                   if math.hypot(m["x"] - b[0], m["y"] - b[1]) < 3.0][-5:]
-                self.blocked_at.append((m["x"], m["y"], m["yaw"]))
-                # spinning guard: lots of turning without getting anywhere
-                if self.spin_deg > 420:
-                    return 0.0, 0.0, 0.0, "", ("STOPPED: turned over 420 deg without walking 0.3 m "
-                                               "(no clear way found)")
-                # 1st: the cheapest heading that is free and that it can turn to
-                b = self.best_heading(m, a.slow + 0.5) or self.best_heading(m, a.slow)
-                if b is not None:
-                    return self.start_exact(m, b[0], f"OBSTACLE {d:.2f} m ({src}, {side_word(side)})")
                 tight = m.get("tb", 0) >= 2
                 cramped = m.get("sweep", 0) >= 2      # something where its corners would swing
                 walked = math.hypot(m["x"] - self.fwd_start[0], m["y"] - self.fwd_start[1])
-                back_ok = walked >= a.back + 0.05 or m.get("back_free", 0.0) >= a.back + 0.15
-                if cramped and not tight and back_ok and self.backups < 3:
+                if cramped and not tight and walked >= a.back + 0.05 and self.backups < 3:
                     self.state, self.back_from, self.blocked = "BACKING", (m["x"], m["y"]), 0
                     self.backups += 1
                     say(f"OBSTACLE {d:.2f} m, cramped for turning: backing up {a.back:.2f} m first")
@@ -1469,7 +1367,8 @@ class Brain:
                             f"{'left' if sd > 0 else 'right'} to make room")
                         return 0.0, 0.0, 0.0, "stopping", None
                     # 2) back up over ground it has just walked on (known clear)
-                    if back_ok and self.backups < 3:
+                    walked = math.hypot(m["x"] - self.fwd_start[0], m["y"] - self.fwd_start[1])
+                    if walked >= a.back + 0.05 and self.backups < 3:
                         self.state, self.back_from, self.blocked = "BACKING", (m["x"], m["y"]), 0
                         self.backups += 1
                         say(f"OBSTACLE {d:.2f} m but too tight to turn: backing up {a.back:.2f} m")
@@ -1477,28 +1376,40 @@ class Brain:
                     return 0.0, 0.0, 0.0, "", (f"STOPPED: obstacle {d:.2f} m ahead and something within "
                                                f"{TURN_RADIUS:.2f} m of the body on both sides, too tight "
                                                f"to turn safely")
+                # just turned toward new floor and a corner is in the way: swing wide
+                # (angle away from it, walk on until the way there is clear, turn back)
+                rel_goal = (math.degrees(wrap(self.goal_h - m["yaw"]))
+                            if self.goal_h is not None else 999.0)
+                if (self.goal_xy is not None and self.goal_tries < 2 and abs(rel_goal) < 35
+                        and d >= 0.3):                              # not when already very close
+                    self.goal_tries += 1
+                    sd = 0
+                    for cand in ((-side, side) if side != 0 else (1, -1)):
+                        lane = m.get("shift_l" if cand > 0 else "shift_r", 0.0)
+                        lane_ok = lane is None or lane >= 1.5          # clear 1.5 m past the corner
+                        if lane_ok and (self.ray_free(m, cand * 30) or 0.0) >= 0.9:
+                            sd = cand
+                            break
+                    if sd != 0:
+                        return self.start_swing(m, sd, f"OBSTACLE {d:.2f} m on the way to new floor")
+                self.goal_h = self.goal_xy = None           # give up on that way
+                self.swing = None
                 self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
+                had_goal = self.goal_h
                 self.turn_dir = self.choose_dir(m, side)
                 self.blocked = 0
+                if self.goal_h is not None and self.goal_h is not had_goal:
+                    rel = math.degrees(wrap(self.goal_h - m["yaw"]))
+                    sd = self.wide_turn_side(m, rel)
+                    if sd != 0:
+                        return self.start_swing(m, sd, f"OBSTACLE {d:.2f} m, new floor "
+                                                f"{'left' if rel > 0 else 'right'} but a corner is in the way")
                 rays = {r_[0]: r_ for r_ in (m.get("rays") or [])}
                 sides = [rays[dg][1] for dg in (45, 90, -45, -90) if dg in rays]
                 self.uturn = bool(sides) and max(sides) < 1.0
-                self.exact = False
                 if self.uturn:
                     self.turn_target = None
                     say(f"DEAD END ({d:.2f} m ahead, no room left or right): U-turn")
-                else:
-                    # turn JUST ENOUGH that the way ahead is free (no over-turning)
-                    k = self.just_enough(m, self.turn_dir, a.slow)
-                    k2 = self.just_enough(m, -self.turn_dir, a.slow)
-                    if k is None or (k2 is not None and k > 60 and k2 < k - 45):
-                        if k2 is not None:
-                            k, self.turn_dir = k2, -self.turn_dir
-                    if k is not None:
-                        self.turn_target, self.exact, self.exact_wait = k, True, 0
-                        say(f"OBSTACLE {d:.2f} m ({src}, {side_word(side)}): turning just "
-                            f"{k:.0f} deg {'left' if self.turn_dir > 0 else 'right'} (free beyond that)")
-                        return 0.0, 0.0, 0.0, "stopping", None
                 say(f"OBSTACLE {d:.2f} m ({src}, {side_word(side)}): turning "
                     f"{'left' if self.turn_dir > 0 else 'right'}")
                 return 0.0, 0.0, 0.0, "stopping", None
@@ -1514,27 +1425,37 @@ class Brain:
                     # an opening: a strip the robot's width sees >= 2 m into new floor
                     ops = [r_ for dg, r_ in rays.items() if 60 <= abs(dg) <= 120 and len(r_) > 3
                            and r_[1] >= 2.0 and r_[2] >= 0.35
-                           and r_[2] > ahead[2] + 0.3 and not self.toward_blocked(m, r_[0])]
+                           and r_[2] > ahead[2] + 0.3]
                     best = max(ops, key=lambda r_: (r_[1], -abs(abs(r_[0]) - 90))) if ops else None
-                    if best is not None and self.can_face(m, best[0], 1.5):
-                        return self.start_exact(m, best[0], (
-                            f"JUNCTION: opening {'left' if best[0] > 0 else 'right'} leads to new floor "
-                            f"({best[2] * 100:.0f}% new, ahead {ahead[2] * 100:.0f}%)"))
+                    if best is not None:
+                        self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
+                        self.turn_dir = 1 if best[0] > 0 else -1
+                        self.turn_target = abs(best[0])
+                        self.junction_turn = True
+                        self.set_goal(m, best[0])
+                        say(f"JUNCTION: opening {'left' if best[0] > 0 else 'right'} {abs(best[0]):.0f} deg "
+                            f"leads to new floor ({best[2] * 100:.0f}% new, ahead {ahead[2] * 100:.0f}%): taking it")
+                        return 0.0, 0.0, 0.0, "stopping", None
             # exploring: steer toward the nearest floor not walked yet; if it
             # is far to the side, turn on the spot to face it
             hint = m.get("hint")
             explore_wz = 0.0
-            if hint is not None and self.toward_blocked(m, math.degrees(wrap(hint - m["yaw"]))):
-                hint = None               # new floor is back where it just got blocked: not now
             if hint is not None:
                 err = wrap(hint - m["yaw"])
                 walked_since = (math.hypot(m["x"] - self.explore_from[0], m["y"] - self.explore_from[1])
                                 if self.explore_from is not None else 9.0)
                 if (abs(err) > math.radians(70) and d > a.slow and m.get("sweep", 0) < 2
                         and walked_since >= 1.0):
-                    eg = math.degrees(err)
-                    if self.can_face(m, eg, a.slow):
-                        return self.start_exact(m, eg, "EXPLORING: new floor that way")
+                    self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
+                    self.turn_dir = 1 if err > 0 else -1
+                    self.turn_target = abs(math.degrees(err))
+                    self.set_goal(m, math.degrees(err))
+                    sd = self.wide_turn_side(m, math.degrees(err))
+                    if sd != 0:
+                        return self.start_swing(m, sd, "EXPLORING: new floor that way but a corner is in the way")
+                    say(f"EXPLORING: new floor is {'left' if err > 0 else 'right'} "
+                        f"{abs(math.degrees(err)):.0f} deg, turning to it")
+                    return 0.0, 0.0, 0.0, "stopping", None
                 explore_wz = max(-0.12, min(0.12, 0.5 * err))
             # stuck check: walking but not moving
             if self.prog_xy is None or math.hypot(m["x"] - self.prog_xy[0],
@@ -1574,6 +1495,23 @@ class Brain:
                 return 0.0, 0.0, 0.0, "", "STOPPED: side-step is not moving the robot"
             return 0.0, self.side_dir * a.side_speed, 0.0, f"SIDESTEP {moved:.2f} m", None
 
+        if self.state == "SWING":
+            # walking at an angle away from the corner, until the way to the new
+            # floor is clear (a robot-wide strip, 1.2 m), at most 0.8 m
+            gone = math.hypot(m["x"] - self.swing_from[0], m["y"] - self.swing_from[1])
+            rel = math.degrees(wrap(self.goal_h - m["yaw"]))
+            dx, dy = m["x"] - self.swing_from[0], m["y"] - self.swing_from[1]
+            lat = abs(-math.sin(self.goal_h) * dx + math.cos(self.goal_h) * dy)   # sideways from the old lane
+            done = lat >= SWING_SHIFT or gone >= 0.9 or d < 0.45     # slow here: 0.45 m is enough
+            if now - self.prog_t > 12.0 and gone < 0.03:
+                done = True
+            if done:
+                self.swing = "back"
+                self.start_turn(m, 1 if rel > 0 else -1, abs(rel))
+                say(f"Swung {gone:.2f} m wide: turning {abs(rel):.0f} deg back toward the new floor")
+                return 0.0, 0.0, 0.0, "turning back", None
+            return a.slow_speed, 0.0, 0.0, f"SWING WIDE {gone:.2f} m", None
+
         if self.state == "CREEP":
             gone = math.hypot(m["x"] - self.creep_from[0], m["y"] - self.creep_from[1])
             if gone >= self.creep_dist:
@@ -1600,11 +1538,7 @@ class Brain:
         self.prev_yaw = m["yaw"]
         self.prog_xy, self.prog_t = None, now
         deg = abs(math.degrees(self.turned))
-        too_close = m.get("tb", 0) >= 2
-        if self.exact and self.turn_target is not None:
-            left = self.turn_target - deg
-            too_close = m.get("reach_l" if self.turn_dir > 0 else "reach_r", 150.0) < min(5.0, max(left, 0.0))
-        if too_close:
+        if m.get("tb", 0) >= 2:
             # something came close while turning: if the way ahead (as it points
             # now) is free, walk on a bit to where there is room, then go on from there
             creep = m.get("creep")
@@ -1612,17 +1546,9 @@ class Brain:
                 self.backups += 1
                 self.state, self.creep_from, self.creep_dist, self.blocked = \
                     "CREEP", (m["x"], m["y"]), creep, 0
-                self.turn_target, self.junction_turn, self.uturn = None, False, False
+                self.swing, self.turn_target, self.junction_turn, self.uturn = None, None, False, False
                 say(f"Too tight to keep turning after {deg:.0f} deg, but {d:.2f} m free ahead: "
                     f"walking {creep:.2f} m on, then deciding again")
-                return 0.0, 0.0, 0.0, "stopping", None
-            if m.get("back_free", 0.0) >= a.back + 0.15 and self.backups < 4:
-                self.backups += 1
-                self.state, self.back_from, self.blocked = "BACKING", (m["x"], m["y"]), 0
-                self.turn_target, self.junction_turn, self.uturn = None, False, False
-                self.exact = False
-                say(f"Too tight to keep turning after {deg:.0f} deg: backing up {a.back:.2f} m "
-                    f"(clear behind), then deciding again")
                 return 0.0, 0.0, 0.0, "stopping", None
             return 0.0, 0.0, 0.0, "", (f"STOPPED: something came within {TURN_RADIUS:.2f} m of the "
                                   f"body while turning, too tight to keep turning")
@@ -1637,16 +1563,7 @@ class Brain:
             need, room = a.min_turn, a.slow
             if self.uturn:
                 need, room = 170.0, a.stop          # half a turn, then go if 0.8 m is free
-            if self.exact and self.turn_target is not None:
-                need, room = self.turn_target, a.stop
-                if deg >= need and ld <= room:
-                    self.exact_wait = getattr(self, "exact_wait", 0) + 1
-                    if self.exact_wait > 6:              # not clear after all: decide again from here
-                        self.spin_deg += deg
-                        self.exact, self.turn_target, self.exact_wait = False, None, 0
-                        self.state, self.blocked = "FORWARD", 2
-                        return 0.0, 0.0, 0.0, "re-deciding", None
-            elif self.turn_target is not None:
+            if self.turn_target is not None:
                 hint = m.get("hint")
                 if deg > self.turn_target + 60:
                     self.turn_target = None       # that way did not work out
@@ -1658,16 +1575,18 @@ class Brain:
                 else:
                     need = max(need, self.turn_target - 10)
             self.clear = self.clear + 1 if (deg >= need and ld > room) else 0
-        if self.exact and self.turn_target is not None and deg >= self.turn_target \
-                and self.clear < a.clear_frames:
-            return 0.0, 0.0, 0.0, f"TURNED {deg:.0f} deg, checking ahead {d:.2f} m", None
+        if self.clear >= a.clear_frames and self.swing == "out":
+            self.state, self.swing, self.swing_from = "SWING", "fwd", (m["x"], m["y"])
+            self.prog_t, self.junction_turn, self.turn_target = now, False, None
+            return 0.0, 0.0, 0.0, "swinging wide", None
         if self.clear >= a.clear_frames:
+            if self.goal_h is not None and self.goal_xy is None or self.swing == "back":
+                self.goal_xy = (m["x"], m["y"])      # facing the new floor from here
+            self.swing = None
             self.state, self.fwd_start, self.backups = "FORWARD", None, 0
             self.turn_target, self.check_xy = None, (m["x"], m["y"])
             self.uturn, self.explore_from = False, (m["x"], m["y"])
-            self.junction_turn, self.exact, self.exact_wait = False, False, 0
-            self.last_turn = self.turn_dir
-            self.spin_deg += deg
+            self.junction_turn = False
             say(f"Clear ({d:.2f} m) after turning {deg:.0f} deg: walking")
             return 0.0, 0.0, 0.0, "clear", None
         return 0.0, 0.0, self.turn_dir * a.turn_rate, f"TURNING {deg:.0f} deg, ahead {d:.2f} m", None
