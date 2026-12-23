@@ -1177,6 +1177,10 @@ class Brain:
         self.junc_xy = None              # where it last checked for side openings
         self.junction_turn = False
         self.check_xy = None             # where it last looked for new floor
+        # swing wide: the way to new floor it turned to (world heading), where that
+        # turn ended, and how often it swung wide for it; swing = which step it is on
+        self.goal_h, self.goal_xy, self.goal_tries = None, None, 0
+        self.swing, self.swing_from, self.swing_dir = None, None, 0
 
     def side_scores(self, m):
         """Exploring: how good the left and right look (open AND not walked yet).
@@ -1194,6 +1198,26 @@ class Brain:
                     best = (sc, abs(dg), r[2])
             out[sg] = best
         return out
+
+    @staticmethod
+    def ray_free(m, rel_deg):
+        """Free distance of the robot-wide strip at rel_deg (nearest 15-deg ray)."""
+        rays = {r_[0]: r_ for r_ in (m.get("rays") or [])}
+        k = int(round(rel_deg / 15.0)) * 15
+        k = ((k + 180) % 360) - 180
+        if k == -180:
+            k = 180
+        r_ = rays.get(k)
+        return r_[1] if r_ is not None else None
+
+    def set_goal(self, m, rel_deg):
+        """It is turning toward new floor: remember that way, to swing wide for it."""
+        self.goal_h = wrap(m["yaw"] + math.radians(rel_deg))
+        self.goal_xy, self.goal_tries = None, 0
+
+    def start_turn(self, m, direction, target, junction=True):
+        self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
+        self.turn_dir, self.turn_target, self.junction_turn = direction, target, junction
 
     def choose_dir(self, m, side):
         hint = m.get("hint")
@@ -1248,6 +1272,9 @@ class Brain:
         self.last_seq = m["seq"]
 
         if self.state == "FORWARD":
+            if self.goal_xy is not None and math.hypot(m["x"] - self.goal_xy[0],
+                                                       m["y"] - self.goal_xy[1]) > 1.5:
+                self.goal_h = self.goal_xy = None          # made it into the new area
             if new_frame:
                 self.blocked = self.blocked + 1 if d < a.stop else 0
             if self.fwd_start is None:
@@ -1293,6 +1320,24 @@ class Brain:
                     return 0.0, 0.0, 0.0, "", (f"STOPPED: obstacle {d:.2f} m ahead and something within "
                                                f"{TURN_RADIUS:.2f} m of the body on both sides, too tight "
                                                f"to turn safely")
+                # just turned toward new floor and a corner is in the way: swing wide
+                # (angle away from it, walk on until the way there is clear, turn back)
+                if self.goal_xy is not None and self.goal_tries < 2:
+                    self.goal_tries += 1
+                    if side != 0:
+                        sd = -side
+                    else:
+                        fl, fr = self.ray_free(m, 30) or 0.0, self.ray_free(m, -30) or 0.0
+                        sd = 1 if fl > fr else -1
+                    if (self.ray_free(m, sd * 30) or 0.0) >= 1.0:
+                        self.swing, self.swing_dir = "out", sd
+                        self.start_turn(m, sd, 30)
+                        self.blocked = 0
+                        say(f"OBSTACLE {d:.2f} m on the way to new floor: swinging wide "
+                            f"(a little {'left' if sd > 0 else 'right'}, ahead, then back)")
+                        return 0.0, 0.0, 0.0, "stopping", None
+                self.goal_h = self.goal_xy = None           # give up on that way
+                self.swing = None
                 self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
                 self.turn_dir = self.choose_dir(m, side)
                 self.blocked = 0
@@ -1324,6 +1369,7 @@ class Brain:
                         self.turn_dir = 1 if best[0] > 0 else -1
                         self.turn_target = abs(best[0])
                         self.junction_turn = True
+                        self.set_goal(m, best[0])
                         say(f"JUNCTION: opening {'left' if best[0] > 0 else 'right'} {abs(best[0]):.0f} deg "
                             f"leads to new floor ({best[2] * 100:.0f}% new, ahead {ahead[2] * 100:.0f}%): taking it")
                         return 0.0, 0.0, 0.0, "stopping", None
@@ -1340,6 +1386,7 @@ class Brain:
                     self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
                     self.turn_dir = 1 if err > 0 else -1
                     self.turn_target = abs(math.degrees(err))
+                    self.set_goal(m, math.degrees(err))
                     say(f"EXPLORING: new floor is {'left' if err > 0 else 'right'} "
                         f"{abs(math.degrees(err)):.0f} deg, turning to it")
                     return 0.0, 0.0, 0.0, "stopping", None
@@ -1381,6 +1428,22 @@ class Brain:
             if now - self.prog_t > 12.0 and moved < 0.03:
                 return 0.0, 0.0, 0.0, "", "STOPPED: side-step is not moving the robot"
             return 0.0, self.side_dir * a.side_speed, 0.0, f"SIDESTEP {moved:.2f} m", None
+
+        if self.state == "SWING":
+            # walking at an angle away from the corner, until the way to the new
+            # floor is clear (a robot-wide strip, 1.2 m), at most 0.8 m
+            gone = math.hypot(m["x"] - self.swing_from[0], m["y"] - self.swing_from[1])
+            rel = math.degrees(wrap(self.goal_h - m["yaw"]))
+            gf = self.ray_free(m, rel)
+            done = (gf is not None and gf >= 1.2 and gone >= 0.15) or gone >= 0.8 or d < a.stop
+            if now - self.prog_t > 12.0 and gone < 0.03:
+                done = True
+            if done:
+                self.swing = "back"
+                self.start_turn(m, 1 if rel > 0 else -1, abs(rel))
+                say(f"Swung {gone:.2f} m wide: turning {abs(rel):.0f} deg back toward the new floor")
+                return 0.0, 0.0, 0.0, "turning back", None
+            return a.slow_speed, 0.0, 0.0, f"SWING WIDE {gone:.2f} m", None
 
         if self.state == "CREEP":
             gone = math.hypot(m["x"] - self.creep_from[0], m["y"] - self.creep_from[1])
@@ -1434,7 +1497,14 @@ class Brain:
                 else:
                     need = max(need, self.turn_target - 10)
             self.clear = self.clear + 1 if (deg >= need and ld > room) else 0
+        if self.clear >= a.clear_frames and self.swing == "out":
+            self.state, self.swing, self.swing_from = "SWING", "fwd", (m["x"], m["y"])
+            self.prog_t, self.junction_turn, self.turn_target = now, False, None
+            return 0.0, 0.0, 0.0, "swinging wide", None
         if self.clear >= a.clear_frames:
+            if self.goal_h is not None and self.goal_xy is None or self.swing == "back":
+                self.goal_xy = (m["x"], m["y"])      # facing the new floor from here
+            self.swing = None
             self.state, self.fwd_start, self.backups = "FORWARD", None, 0
             self.turn_target, self.check_xy = None, (m["x"], m["y"])
             self.uturn, self.explore_from = False, (m["x"], m["y"])
