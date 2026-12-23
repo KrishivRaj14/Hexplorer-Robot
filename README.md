@@ -45,7 +45,7 @@ anything else). Picture: http://192.168.1.10:8081
     cd $HOME\hexapod-code; git pull; scp -O wander.py explore.py people_check.py cam_sender.py cam_receiver.py robot_start.sh robot@192.168.1.10:~/
     bash ~/robot_start.sh --explore --minutes 20
 
-Page: http://192.168.1.10:8080 - green = covered, yellow = floor it still has to go
+Page: http://192.168.1.10:8080 - green = covered (it was within 2 m; COVER in explore.py), yellow = floor it still has to go
 to, black = walls, blue = planned path, orange = stops, purple = low thing the
 camera saw, red = robot at real size. Saved to ~/explore_map.png.
 

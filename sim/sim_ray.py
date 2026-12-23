@@ -115,9 +115,11 @@ for p in tr[::20]:
     d=np.hypot(T[:,0]-p[0],T[:,1]-p[1]); k=np.flatnonzero((d<1.0)&~hit)
     if len(k):
         r=cast(p[0],p[1],np.arctan2(T[k,1]-p[1],T[k,0]-p[0]),S); hit[k[r>d[k]]]=True
+areas=dict(ware=[(3,.2,17,2),(3,3,17,5.5),(3,6.5,17,9),(3,10,17,11.8),(9,0,11,12),(0,0,3,12),(17,0,20,12)]).get(sys.argv[2],[(0,1.8,3.4,5.1),(3.4,1.8,6.8,5.1),(6.8,1.8,10,5.1),(0,-3.5,5,-.2),(5,-3.5,10,-.2),(0,0,5,1.6),(5,0,10,1.6)])
+inn=sum(bool(((tr[:,0]>q[0]+.2)&(tr[:,0]<q[2]-.2)&(tr[:,1]>q[1]+.2)&(tr[:,1]<q[3]-.2)).any()) for q in areas)
 walk=np.hypot(*np.diff(tr[:,:2],axis=0).T).sum()
 res=[l for l in out.splitlines() if l.startswith("Result")][0][8:80]
-print(f"{os.path.basename(F):12s} {sys.argv[2]} {sys.argv[3]}: covered {100*hit.mean():3.0f}% | walked {walk:5.1f} m in {(ft.t-1000)/60:.1f} min | closest {R['min']:.2f} m at {R['at']} | think max {max(cost)*1000:.0f} ms avg {np.mean(cost)*1000:.0f} | {res}")
+print(f"{os.path.basename(F):12s} {sys.argv[2]} {sys.argv[3]}: rooms/aisles entered {inn}/{len(areas)} | within 1 m {100*hit.mean():3.0f}% | walked {walk:5.1f} m in {(ft.t-1000)/60:.1f} min | closest {R['min']:.2f} m at {R['at']} | think max {max(cost)*1000:.0f} ms avg {np.mean(cost)*1000:.0f} | {res}")
 open(f"/tmp/simlog_{os.path.basename(F)}_{sys.argv[2]}_{sys.argv[3]}.txt","w").write(out)
 if pic and EXP:
     ex.map_t=0; lx,ly=lid(); open(pic,"wb").write(ex.draw(lx,ly,R["yaw"],ft.t+10) or b"")

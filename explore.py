@@ -6,7 +6,8 @@
 
 How it works:
   1. MAP    the LiDAR draws walls (black) and floor it can see (yellow). Floor
-            within 1 m of where the robot walked turns green = covered.
+            within 2 m of where the robot walked turns green = covered
+            (each room and pathway once, not every corner).
   2. PLAN   one chunk at a time (~8 m): nearest yellow floor, then the next
             nearest, ... keeping away from walls where there is room.
   3. FOLLOW it walks exactly that path. The chunk does not change on the way.
@@ -32,12 +33,13 @@ import wander as w  # noqa: E402
 
 CELL = 0.10            # map squares (m)
 RANGE = 8.0            # how far the LiDAR draws the map (m)
-COVER = 1.0            # floor this close to the robot counts as covered (m)
+COVER = 2.0            # floor this close to the robot (and in view) counts as covered (m);
+                       # 1.0 = every corner, 2.0 = visit each room and pathway once
 CLEAR = 0.30           # path keeps at least this from obstacles (robot half width 0.235)
 SPIN = 0.50            # stops only where it has room to turn round (its corners reach 0.49)
 COMFORT = 0.70         # ... and prefers this much where there is room
 CHUNK = 8.0            # length of one planned chunk (m)
-MIN_PATCH = 20         # ignore yellow patches smaller than this (squares, 0.2 m2)
+MIN_PATCH = 100        # ignore leftover yellow patches smaller than this (squares, 1 m2)
 RECHECK = 1.0          # s of fresh LiDAR before going around something
 CAM_FAR = 1.0          # low things seen by the camera closer than this go on the map (floor reads ~1.3-1.5)
 CAM_KEEP = 600.0       # s: low things only the camera sees stay on the map
@@ -276,9 +278,9 @@ class Mapper:
         path, goals, length = [cur], [], 0.0
         while length < CHUNK and len(goals) < 8:
             # worth a visit: a good patch of yellow around it (big ones first)
-            around = _box_sum(yellow, 5)
+            around = _box_sum(yellow, 8)
             leg = None
-            for need in (50, MIN_PATCH):
+            for need in (150, MIN_PATCH):
                 target = yellow & W["go"] & (around >= need) & (W["clr"] >= SPIN)
                 if not target.any():
                     continue
