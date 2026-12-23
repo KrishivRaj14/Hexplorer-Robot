@@ -2,3 +2,5 @@
 notes.txt
 *.key
 __pycache__/
+hx_vision/lib/
+__pycache__/

@@ -31,14 +31,17 @@ wander.py is unchanged. Copy it over and run it with `--warehouse`:
 
 Its map is saved to ~/warehouse_map.png.
 
-## People check (LiDAR, robot does not move)
+## People check (LiDAR + camera, robot does not move)
 
-    scp -O people_check.py robot_start.sh robot@192.168.1.10:~/
+    scp -O -r hx_vision person_cam.py people_check.py wander.py cam_sender.py cam_receiver.py robot_start.sh robot@192.168.1.10:~/
     bash ~/robot_start.sh --people
 
-Prints "PERSON? 2.1 m +15 deg" for every person-shaped thing (0.15-0.8 m wide,
-top 1.3-2.0 m, a column, wider than a pole at chest height, not touching
-anything else). Picture: http://192.168.1.10:8081
+Page: http://192.168.1.10:8081
+green PERSON = the camera recognises a human (3 of 5 pictures), distance from the LiDAR;
+blue person? = person-shaped for the LiDAR but outside the camera's view or too dark;
+orange no = wrong shape, or the camera looks at it and sees no human.
+The detector (hx_vision: YOLOX-tiny + onnxruntime) runs on the mini PC without internet
+and installs nothing.
 
 ## explore.py: cover the whole floor by following a planned path
 

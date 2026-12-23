@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""people_check.py - find PEOPLE with the LiDAR (step 1 of "dance when it sees
-someone"). The robot does NOT move. Run it with the sensors on:
+"""people_check.py - find PEOPLE with the LiDAR and the camera (for "dance when
+it sees someone"). The robot does NOT move. Run it with the sensors on:
 
   bash ~/robot_start.sh --people        (starts the sensors if needed, then this)
 
@@ -22,13 +22,19 @@ Every LiDAR frame (the last ~0.5 s of points, straightened with the IMU):
        * two legs: two columns 5-30 cm wide, 0.12-0.55 m apart ("two legs")
        * someone it recognised further away who walked closer ("followed")
 
-Person-shaped things that are not people (coat stand, tall thin lamp) also
-pass - the camera will check those later (step 2).
+The CAMERA then checks (person_cam.py, a small neural network, ~5 pictures/s):
+  PERSON        green   the camera recognises a human there (3 of the last 5
+                        pictures) and the LiDAR gives the distance
+  person?       blue    person-shaped for the LiDAR, but outside the camera's
+                        view (it sees ~27 deg to each side), or too dark
+  not a person  orange  the camera looks right at it and sees no human, or
+                        the shape is wrong
+Someone the camera is sure about counts even if the LiDAR shape failed (next to
+a wall, sitting, only legs).
 
 Output: a line per candidate twice a second, and a page at
-http://192.168.1.10:8081 with: the LiDAR from above (green = person candidate,
-orange = person-sized but rejected; grey = everything else), the camera
-picture with a line where each of those blobs is, and the list with reasons.
+http://192.168.1.10:8081 with the LiDAR from above, the camera picture (box =
+what the camera recognised, line = where the LiDAR has it) and the list.
 """
 import math
 import os
@@ -42,6 +48,7 @@ sys.path.insert(0, os.path.expanduser("~"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wander import (fit_floor, level_rotation, png_bytes, SELF_HALF_WIDTH, SELF_BACK,  # noqa: E402
                     LIDAR_AHEAD, ROBOT_HALF_LENGTH, ROBOT_HALF_WIDTH)
+from person_cam import DARK  # noqa: E402
 
 CELL = 0.10
 H_LO, H_HI = 0.10, 2.30          # heights kept (above the floor)
@@ -51,7 +58,10 @@ LENGTH_MAX = 0.90
 TOP_MIN, TOP_MAX = 1.30, 2.00
 ALONE = 0.30                     # nothing else this close (m)
 UP_DEG = 52.0                    # the Mid-360 looks up to 52 deg
-CAM_FX = 337.0 / 2               # camera focal length (px) in the half-size picture (320 wide)
+CAM_FX = 610.0                   # COLOUR camera focal length (px) at 640 wide (the depth one is wider)
+CAM_SIDE = 27.0                  # the colour camera sees this far to each side (deg)
+CAM_AHEAD = 0.05                 # roughly how far the camera is ahead of the LiDAR (m)
+CAM_MIN = 0.45                   # how sure the camera has to be
 
 
 def blobs(cells):
@@ -254,7 +264,7 @@ def detect_people(p, lidar_h, up=None):
 
 
 # ---------------------------------------------------------------- picture
-def draw(p, cands, rej, size=480, span=6.0):
+def draw(p, sure, maybe, no, size=480, span=6.0):
     """Top-down picture, robot in the middle facing up, span m to each side."""
     img = np.full((size, size, 3), 250, dtype=np.uint8)
     s = size / (2 * span)
@@ -271,7 +281,7 @@ def draw(p, cands, rej, size=480, span=6.0):
         u, v = px(p[k, 0], p[k, 1])
         ok = (u >= 0) & (u < size) & (v >= 0) & (v < size)
         img[v[ok].astype(int), u[ok].astype(int)] = (150, 150, 150)
-    for lst, col in ((rej, (240, 150, 30)), (cands, (20, 170, 60))):
+    for lst, col in ((no, (240, 150, 30)), (maybe, (40, 110, 230)), (sure, (20, 170, 60))):
         for c in lst:
             u, v = px(c["x"], c["y"])
             rr = max(4, int(0.3 * s))
@@ -286,19 +296,115 @@ def draw(p, cands, rej, size=480, span=6.0):
     return img
 
 
-def cam_picture(img, cands, rej):
-    """The camera picture with a line where each LiDAR blob should be
-    (green = person candidate, orange = rejected). Approximate: the camera
-    and the LiDAR are not at exactly the same spot."""
-    img = img.copy()
+GREEN, BLUE, ORANGE = (20, 170, 60), (40, 110, 230), (240, 150, 30)
+
+
+def cam_bearing(x, y):
+    """Direction (deg, + = left) of a LiDAR position seen from the camera."""
+    return math.degrees(math.atan2(y, max(x - CAM_AHEAD, 0.05)))
+
+
+def px_to_deg(u, w):
+    return math.degrees(math.atan2(w / 2.0 - u, CAM_FX * w / 640.0))
+
+
+class Decide:
+    """Puts LiDAR and camera together."""
+
+    def __init__(self):
+        self.seen = []                 # people: [bearing, [last 5 yes/no], x, y, last n]
+
+    def update(self, cands, rej, boxes, n, light_ok, p):
+        """boxes: camera people [(x0, y0, x1, y1, conf)] of picture n, 640 wide.
+        Returns (sure, maybe, no): lists of dicts like detect_people's."""
+        if boxes is None:                                    # camera check not running
+            for c in cands:
+                c["why"] += "; no camera check"
+            return [], cands, rej
+        sure, maybe, no, used = [], [], list(rej), set()
+        now = []
+        for b in boxes:
+            if b[4] < CAM_MIN or b[3] - b[1] < 40:
+                continue
+            left, right, mid = px_to_deg(b[0], 640), px_to_deg(b[2], 640), px_to_deg((b[0] + b[2]) / 2, 640)
+            best = None
+            for k, c in enumerate(cands + rej):              # which LiDAR thing is it?
+                a = cam_bearing(c["x"], c["y"])
+                if c["x"] > 0.2 and right - 4 <= a <= left + 4 and k not in used:
+                    sc = abs(a - mid) + (0 if k < len(cands) else 6) + 1.5 * c["dist"]
+                    if best is None or sc < best[0]:
+                        best = (sc, k, c)
+            if best:
+                used.add(best[1])
+                x, y, src = best[2]["x"], best[2]["y"], best[2]
+            else:                                            # no blob: nearest LiDAR points that way
+                q = p[(p[:, 0] > 0.3) & (p[:, 2] > 0.25) & (p[:, 2] < 1.9)]
+                a = np.degrees(np.arctan2(q[:, 1], q[:, 0] - CAM_AHEAD))
+                q = q[np.abs(a - mid) < max((left - right) / 4, 1.5)]
+                if len(q) < 5:
+                    continue
+                r = np.sort(np.hypot(q[:, 0], q[:, 1]))[len(q) // 10]
+                x, y, src = r * math.cos(math.radians(mid)), r * math.sin(math.radians(mid)), None
+            now.append((mid, x, y, src, b[4]))
+        for mid, x, y, src, conf in now:                     # 3 of the last 5 pictures
+            t = next((t for t in self.seen if abs(t[0] - mid) < 12 and t[4] != n), None) \
+                or next((t for t in self.seen if abs(t[0] - mid) < 12), None)
+            if t is None:
+                t = [mid, [], x, y, -1]
+                self.seen.append(t)
+            t[0], t[2], t[3] = mid, x, y
+            if t[4] != n:
+                t[1], t[4] = (t[1] + [1])[-5:], n
+            d = dict(src) if src else dict(width=0.0, top=0.0, length=0.0)
+            d.update(x=x, y=y, dist=math.hypot(x, y), bearing=math.degrees(math.atan2(y, x)))
+            if sum(t[1]) >= 3:
+                shape = "" if src is None else f" + LiDAR: {src['why']}"
+                d["why"] = f"camera {conf * 100:.0f}% sure{shape}"
+                sure.append(d)
+            else:
+                d["why"] = "camera sees someone, checking again"
+                maybe.append(d)
+        for t in self.seen:
+            if t[4] not in (n, -1):
+                t[1], t[4] = (t[1] + [0])[-5:], n
+        self.seen = [t for t in self.seen if sum(t[1])]
+        for k, c in enumerate(cands):
+            if k in used:
+                continue
+            a = cam_bearing(c["x"], c["y"])
+            held = next((t for t in self.seen if abs(t[0] - a) < 10 and sum(t[1]) >= 3), None)
+            if held:                                         # missed in this one picture only
+                c["why"] = "camera saw them a moment ago"
+                sure.append(c)
+            elif c["x"] < 0.2 or abs(a) > CAM_SIDE - 3:
+                c["why"] = "outside the camera's view (" + c["why"] + ")"
+                maybe.append(c)
+            elif not light_ok:
+                c["why"] = "too dark for the camera (" + c["why"] + ")"
+                maybe.append(c)
+            else:
+                c["why"] = "right shape, but the camera sees no human"
+                no.insert(0, c)
+        no = [c for c in no if not any(math.hypot(c["x"] - q["x"], c["y"] - q["y"]) < 0.4 for q in sure + maybe)]
+        return sure, maybe, no
+
+
+def cam_picture(img, sure, maybe, no, boxes):
+    """Half-size camera picture: box = recognised human, line = where the LiDAR has it."""
+    img = img[::2, ::2].copy()
     h, w = img.shape[:2]
-    for lst, col in ((rej, (240, 150, 30)), (cands, (20, 200, 60))):
+    for lst, col in ((no, ORANGE), (maybe, BLUE), (sure, GREEN)):
         for c in lst:
-            if c["x"] <= 0.2:
-                continue                                  # behind: not in the picture
-            u = int(round(w / 2 - CAM_FX * c["y"] / c["x"]))
-            if 2 <= u < w - 2:
-                img[:, u - 1:u + 2] = col
+            if c["x"] > 0.3:
+                u = int(round(w / 2 - CAM_FX * w / 640.0 * c["y"] / (c["x"] - CAM_AHEAD)))
+                if 1 <= u < w - 1:
+                    img[:, u - 1:u + 1] = col
+    for b in boxes or []:
+        x0, y0, x1, y1 = (int(v / 2) for v in b[:4])
+        x1, y1 = min(x1, w - 1), min(y1, h - 1)
+        col = GREEN if b[4] >= CAM_MIN else (180, 180, 180)
+        img[y0:y0 + 3, x0:x1 + 1] = img[max(y1 - 2, 0):y1 + 1, x0:x1 + 1] = col
+        img[y0:y1 + 1, x0:x0 + 3] = img[y0:y1 + 1, max(x1 - 2, 0):x1 + 1] = col
     return img
 
 
@@ -306,10 +412,12 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>people check</
 <style>body{font-family:sans-serif;margin:16px}img{border:1px solid #ccc}
 td{padding:2px 10px}</style></head><body>
 <h3>People check - the robot does not move</h3>
+<p><b style="color:#14aa3c">green = PERSON</b> &nbsp; <b style="color:#286ee6">blue = maybe</b> &nbsp;
+<b style="color:#f0961e">orange = not a person</b></p>
 <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
-<div><b>LiDAR, from above</b> (blue = robot, real size, facing up; rings every 1 m)<br>
+<div><b>LiDAR, from above</b> (filled blue box = robot, real size, facing up; circles every 1 m)<br>
 <img id="p" width="480" height="480"></div>
-<div><b>Camera</b> (line = where the LiDAR blob is: green person?, orange no)<br>
+<div><b>Camera</b> (box = human recognised, line = where the LiDAR has it)<br>
 <img id="c" width="480" height="360"></div></div><div id="t"></div>
 <script>
 async function tick(){
@@ -336,7 +444,7 @@ def serve(state, port=8081):
                 if cam is None:
                     body = png_bytes(np.full((240, 320), 200, np.uint8))
                 else:
-                    body = png_bytes(cam_picture(cam, state.get("cands", []), state.get("rej", [])))
+                    body = png_bytes(cam_picture(cam, *state.get("groups", ([], [], [])), state.get("boxes")))
                 ct = "image/png"
             elif self.path.startswith("/list.html"):
                 body, ct = state.get("html", "").encode(), "text/html"
@@ -350,17 +458,14 @@ def serve(state, port=8081):
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
 
 
-def listing(cands, rej, info):
+def listing(sure, maybe, no, info):
     rows = [f"<p>{info}</p><table><tr><th></th><th>distance</th><th>direction</th>"
             "<th>width</th><th>top</th><th></th></tr>"]
-    for c in cands:
-        rows.append(f"<tr style='color:#128a3c'><td><b>PERSON?</b></td><td>{c['dist']:.2f} m</td>"
-                    f"<td>{c['bearing']:+.0f} deg</td><td>{c['width']:.2f} m</td><td>{c['top']:.2f} m</td>"
-                    f"<td>{c['why']}</td></tr>")
-    for c in rej[:8]:
-        rows.append(f"<tr style='color:#c06a00'><td>no</td><td>{c['dist']:.2f} m</td>"
-                    f"<td>{c['bearing']:+.0f} deg</td><td>{c['width']:.2f} m</td><td>{c['top']:.2f} m</td>"
-                    f"<td>{c['why']}</td></tr>")
+    for lst, name, col in ((sure, "PERSON", "#128a3c"), (maybe, "person?", "#1e50c8"), (no[:8], "no", "#c06a00")):
+        for c in lst:
+            size = (f"<td>{c['width']:.2f} m</td><td>{c['top']:.2f} m</td>" if c["top"] else "<td>-</td><td>-</td>")
+            rows.append(f"<tr style='color:{col}'><td><b>{name}</b></td><td>{c['dist']:.2f} m</td>"
+                        f"<td>{c['bearing']:+.0f} deg</td>{size}<td>{c['why']}</td></tr>")
     return "".join(rows) + "</table><p>direction: + = left, - = right, 0 = straight ahead</p>"
 
 
@@ -376,7 +481,7 @@ def main():
                      history=HistoryPolicy.KEEP_LAST, depth=2)
     rng = np.random.default_rng(1)
     imu = {"acc": None, "t": 0.0}
-    follow = Follow()
+    follow, decide = Follow(), Decide()
     frames = []                       # last few frames (robot standing still)
     st = {"coef": None, "png": None, "html": "", "last_print": 0.0}
     threading.Thread(target=serve, args=(st,), daemon=True).start()
@@ -413,30 +518,54 @@ def main():
         pl = np.c_[p[:, :2], h]
         cands, rej = detect_people(pl, -c, view_limit(R) if R is not None else None)
         cands = follow.update(pl, cands, now)
-        info = (f"LiDAR {-c:.2f} m above the floor, {'IMU-levelled' if R is not None else 'NO IMU'}, "
+        light = st.get("light")
+        sure, maybe, no = decide.update(cands, rej, st.get("boxes"), st.get("cam_n", 0),
+                                        light is None or light >= DARK, pl)
+        cam = st.get("cam_state", "starting") if st.get("boxes") is None else (
+            f"on, {st['cam_ms']:.0f} ms per picture, brightness {light:.0f}" + (" TOO DARK" if light < DARK else ""))
+        info = (f"Camera check: {cam}. LiDAR {-c:.2f} m above the floor, {'IMU-levelled' if R is not None else 'NO IMU'}, "
                 f"{len(p)} points")
-        st["png"] = png_bytes(draw(pl, cands, rej))
-        st["cands"], st["rej"] = cands, rej
-        st["html"] = listing(cands, rej, info)
+        st["png"] = png_bytes(draw(pl, sure, maybe, no))
+        st["groups"] = (sure, maybe, no)
+        st["html"] = listing(sure, maybe, no, info)
         if now - st["last_print"] > 0.5:
             st["last_print"] = now
-            if cands:
-                print("  ".join(f"PERSON? {c_['dist']:.1f} m {c_['bearing']:+.0f} deg "
-                                f"(w {c_['width']:.2f}, top {c_['top']:.2f})" for c_ in cands), flush=True)
-            else:
-                near = [r_ for r_ in rej if r_["dist"] < 5]
-                print("nobody" + (f"   (nearest no: {near[0]['dist']:.1f} m, {near[0]['why']})" if near else ""),
-                      flush=True)
+            say = [f"PERSON {c_['dist']:.1f} m {c_['bearing']:+.0f} deg ({c_['why']})" for c_ in sure]
+            say += [f"person? {c_['dist']:.1f} m {c_['bearing']:+.0f} deg ({c_['why']})" for c_ in maybe]
+            print("  ".join(say) if say else "nobody", flush=True)
 
     def on_color(m):
         try:
             img = np.frombuffer(bytes(m.data), dtype=np.uint8).reshape(m.height, m.width, -1)
-            img = img[::2, ::2, :3]
+            img = img[:, :, :3]
             if m.encoding.lower().startswith("bgr"):
                 img = img[:, :, ::-1]
-            st["cam"] = np.ascontiguousarray(img)
+            st["cam"], st["pic_n"] = np.ascontiguousarray(img), st.get("pic_n", 0) + 1
         except Exception:  # noqa  (a bad picture must not stop the check)
             pass
+
+    def look():
+        """Camera check in its own thread, always on the newest picture."""
+        try:
+            from person_cam import PersonCam
+            net = PersonCam()
+        except Exception as e:  # noqa  (the LiDAR part still works)
+            st["cam_state"] = f"OFF ({e})"
+            print(f"camera check is off: {e}", flush=True)
+            return
+        st["cam_state"] = "waiting for a picture"
+        done = 0
+        while True:
+            if st.get("pic_n", 0) == done:
+                time.sleep(0.02)
+                continue
+            done, img, t = st["pic_n"], st["cam"], time.time()
+            found, light = net.find(img)
+            k = 640.0 / img.shape[1]
+            st["light"], st["cam_ms"] = light, 1000 * (time.time() - t)
+            st["cam_n"], st["boxes"] = done, [tuple(v * k for v in b[:4]) + (b[4],) for b in found]
+            time.sleep(max(0.0, 0.15 - (time.time() - t)))
+    threading.Thread(target=look, daemon=True).start()
 
     node.create_subscription(Image, "/camera/color/image_raw", on_color, qos)
     node.create_subscription(Imu, "/livox/imu", on_imu, qos)

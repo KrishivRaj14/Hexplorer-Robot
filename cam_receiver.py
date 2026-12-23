@@ -11,7 +11,6 @@ import struct
 import sys
 import time
 
-import numpy as np
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image
@@ -61,9 +60,8 @@ def main():
                     depth, color = read(s, ld), read(s, lc)
                     pub_d.publish(image(node, 480, 640, "16UC1", 1280, depth))
                     if n % 2 == 0:
-                        c = np.frombuffer(color, np.uint8).reshape(240, 320, 3)
-                        c = np.repeat(np.repeat(c, 2, 0), 2, 1)          # same size as before
-                        pub_c.publish(image(node, 480, 640, "bgr8", 1920, c.tobytes()))
+                        if lc == 640 * 480 * 3:
+                            pub_c.publish(image(node, 480, 640, "bgr8", 1920, color))
                     n += 1
                     ages.append(waited + time.time() - t1)
                     if time.time() - t_print > 5:

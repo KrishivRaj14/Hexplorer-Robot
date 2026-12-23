@@ -3,7 +3,7 @@
 
 Sends the RealSense pictures to cam_receiver.py on the mini PC without a queue:
 the receiver asks, and gets the NEWEST picture. A slow network gives fewer
-pictures, never older ones.  Depth 640x480 (mm), colour 320x240 (BGR).
+pictures, never older ones.  Depth 640x480 (mm), colour 640x480 (BGR).
 """
 import socket
 import struct
@@ -56,7 +56,7 @@ def grab():
         depth = np.asanyarray(d.get_data())
         if abs(scale - 0.001) > 1e-6:                       # always millimetres
             depth = np.clip(depth * (scale * 1000.0), 0, 65535).astype(np.uint16)
-        color = np.ascontiguousarray(np.asanyarray(c.get_data())[::2, ::2])
+        color = np.ascontiguousarray(np.asanyarray(c.get_data()))
         with cond:
             new.update(n=new["n"] + 1, depth=depth.tobytes(), color=color.tobytes(), t=time.time())
             cond.notify_all()
