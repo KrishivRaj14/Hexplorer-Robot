@@ -34,7 +34,8 @@ Its map is saved to ~/warehouse_map.png.
 ## People check (LiDAR + camera, robot does not move)
 
     scp -O -r hx_vision person_cam.py people_check.py wander.py cam_sender.py cam_receiver.py robot_start.sh robot@192.168.1.10:~/
-    bash ~/robot_start.sh --people
+    bash ~/robot_start.sh --people            # robot stays as it is
+    bash ~/robot_start.sh --people --stand    # robot stands up (needs stand_hold.py; never walks)
 
 Page: http://192.168.1.10:8081 - people all around the robot, up to 4 m away.
 green PERSON = the camera recognises a human (3 of 5 pictures), distance from the LiDAR;

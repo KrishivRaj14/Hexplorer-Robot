@@ -12,6 +12,7 @@
 #   bash ~/robot_start.sh --old-camera        # use the previous owner's (slower) camera programs
 #   bash ~/robot_start.sh --warehouse         # run the simple warehouse.py instead of wander.py
 #   bash ~/robot_start.sh --people            # people_check.py: find people with the LiDAR (no moving)
+#   bash ~/robot_start.sh --people --stand    # same, but the robot stands up (never walks; max 10 min)
 #
 # The sensors STAY ON after wander.py ends, so the next run starts in seconds:
 #   * sensor already sending data -> used as it is
@@ -200,5 +201,19 @@ else
 fi
 [ "$SCRIPT" = wander.py ] || [ "$SCRIPT" = warehouse.py ] || [ -f ~/wander.py ] || fail "~/wander.py is needed too"
 [ -f ~/"$SCRIPT" ] || fail "~/$SCRIPT is not on the robot - copy it over with scp first"
-python3 ~/"$SCRIPT" "${WANDER_ARGS[@]}"
+if [ "$SCRIPT" = people_check.py ] && [[ " ${WANDER_ARGS[*]} " == *" --stand "* ]]; then
+    # stand_hold.py stands and holds still; Ctrl+C: it lies down, damping, and
+    # only then the detector is stopped
+    [ -f ~/stand_hold.py ] || fail "~/stand_hold.py is not on the robot - copy it over with scp first"
+    python3 ~/people_check.py &
+    PEOPLE=$!
+    trap : INT                      # Ctrl+C goes to stand_hold.py; this script waits for it
+    trap 'kill $PEOPLE 2>/dev/null' EXIT
+    say "the robot STANDS UP now (it does not walk). Ctrl+C: it lies down."
+    ( source ~/robot_controller_release/ros2_packages/setup.bash
+      export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      exec python3 ~/stand_hold.py )
+else
+    python3 ~/"$SCRIPT" "${WANDER_ARGS[@]}"
+fi
 say "$SCRIPT finished. Sensors are still on (turn off: bash ~/robot_start.sh --stop-sensors)."
