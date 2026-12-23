@@ -31,15 +31,17 @@ SENSING (each LiDAR frame, ~7 per second)
     than 10 deg are ignored (the camera is slow, ~2 pictures a second)
 
 WALKING (20 times a second)
-  * walk at 0.15 m/s; slow to 0.10 m/s below 1.2 m; below 0.8 m (two frames
+  * walk at 0.18 m/s; slow to 0.12 m/s below 1.2 m; below 0.8 m (two frames
     in a row): stop and turn
   * turn toward the side leading to new floor (else the more open side, away
     from the obstacle) until 1.2 m ahead is clear, at least 20 deg
   * dead end (less than 1 m free at 45 and 90 deg both sides): one 180 deg
     U-turn, then walk on
   * room to turn: nothing within 0.35 m of the body centre (--turn-room); if
-    something is within 0.45 m it first backs up 0.3 m the way it came; if one
-    side is tight and the other open it side-steps; else it stops
+    something is within 0.45 m it first backs up 0.3 m the way it came; if too
+    tight but there is room ahead, it walks up to 0.4 m further to a spot with
+    room, then turns; if one side is tight and the other open it side-steps;
+    else it stops
   * sensors missing: stand still up to 2 s, then stop; not moving for 10 s:
     stop; turned a full circle still blocked: stop
 
