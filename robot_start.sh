@@ -8,6 +8,7 @@
 #   bash ~/robot_start.sh --no-camera         # LiDAR only
 #   bash ~/robot_start.sh --restart-sensors   # restart the sensors even if they work
 #   bash ~/robot_start.sh --stop-sensors      # just turn all sensors off, then quit
+#   bash ~/robot_start.sh --warehouse         # run the simple warehouse.py instead of wander.py
 #
 # The sensors STAY ON after wander.py ends, so the next run starts in seconds:
 #   * sensor already sending data -> used as it is
@@ -25,11 +26,13 @@ SSH="ssh -o BatchMode=yes -o ConnectTimeout=5"
 USE_CAMERA=1
 RESTART=0
 STOP_ONLY=0
+SCRIPT=wander.py
 WANDER_ARGS=()
 for a in "$@"; do
     case "$a" in
         --restart-sensors) RESTART=1 ;;
         --stop-sensors)    STOP_ONLY=1 ;;
+        --warehouse)       SCRIPT=warehouse.py ;;
         --no-camera)       USE_CAMERA=0; WANDER_ARGS+=("$a") ;;
         *)                 WANDER_ARGS+=("$a") ;;
     esac
@@ -154,9 +157,10 @@ fi
 
 # ---- 4. run wander.py (the sensors keep running afterwards)
 say "all sensors running. Live view: http://192.168.1.10:8080"
-say "starting wander.py ${WANDER_ARGS[*]}"
+say "starting $SCRIPT ${WANDER_ARGS[*]}"
 source /opt/ros/humble/setup.bash
 source ~/robot_controller_release/ros2_packages/setup.bash
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-python3 ~/wander.py "${WANDER_ARGS[@]}"
-say "wander.py finished. Sensors are still on (turn off: bash ~/robot_start.sh --stop-sensors)."
+[ -f ~/"$SCRIPT" ] || fail "~/$SCRIPT is not on the robot - copy it over with scp first"
+python3 ~/"$SCRIPT" "${WANDER_ARGS[@]}"
+say "$SCRIPT finished. Sensors are still on (turn off: bash ~/robot_start.sh --stop-sensors)."

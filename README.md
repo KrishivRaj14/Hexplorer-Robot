@@ -19,3 +19,14 @@ Ctrl+C: the robot lies down; the sensors keep running.
 The first run asks once for the Jetson password (123) to set up password-free
 login. Logs: /tmp/hx_*.log.
 Live view: http://192.168.1.10:8080
+
+## Warehouse version (simple)
+
+`warehouse.py` is a simpler copy of wander.py for open spaces (wide aisles):
+same sensors, memory, exploring and map, without the tight-corner tricks.
+wander.py is unchanged. Copy it over and run it with `--warehouse`:
+
+    scp -O warehouse.py robot_start.sh robot@192.168.1.10:~/
+    bash ~/robot_start.sh --warehouse --minutes 10
+
+Its map is saved to ~/warehouse_map.png.
