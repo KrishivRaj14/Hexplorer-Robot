@@ -47,6 +47,9 @@ def run(name, segs, start, minutes=2, picture=None, lowbox=None):
         if md is not None and (res["l_front"] is None or md<res["l_front"]-0.05): res["l_front"],res["l_side"]=md,ms
         res["tb"]=mem.turn_blocked(lx,ly,R["yaw"]); res["near_l"],res["near_r"]=mem.side_near(lx,ly,R["yaw"])
         res["tb_l"],res["tb_r"]=mem.turn_blocked_sides(lx,ly,R["yaw"]); res["room_l"],res["room_r"]=mem.turn_blocked_sides(lx,ly,R["yaw"],0.25)
+        if hasattr(w,"SWING_SHIFT"):
+            for nm,sg in (("shift_l",1),("shift_r",-1)):
+                res[nm]=mem.front(lx-sg*w.SWING_SHIFT*math.sin(R["yaw"]),ly+sg*w.SWING_SHIFT*math.cos(R["yaw"]),R["yaw"])[0]
         res["creep"]=(mem.creep_room(lx,ly,R["yaw"]) if res["tb"]>=2 and hasattr(mem,"creep_room") else None)
         if hasattr(w,"Explorer"):
             ccx,ccy=R["cx"],R["cy"]

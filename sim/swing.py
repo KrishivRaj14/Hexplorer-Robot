@@ -5,7 +5,7 @@ from sim_old import *
 segs=[(-0.6,1.0,-0.6,4),(1.2,-3,1.2,4),(-0.6,4,1.2,4),      # top part of the corridor
       (-5,1.0,-0.6,1.0),(-5,-0.45,-0.6,-0.45),(-5,-0.45,-5,1.0),  # left hallway
       (-0.6,-0.45,-0.6,-3),(-0.6,-3,1.2,-3)]                       # bottom part (dead end)
-segs+=box(-0.6,0.85,0.1,1.15)+box(-0.95,-0.45,-0.6,-0.2)   # junk at both corners
+segs+=box(-0.6,0.85,0.1,1.15)+box(-1.6,-0.45,-1.2,0.0)   # junk at both corners
 Orig=w.Explorer
 class Pre(Orig):
     def update(self,x,y,yaw,mem,o):

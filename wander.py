@@ -42,6 +42,9 @@ WALKING (20 times a second)
     tight but there is room ahead, it walks up to 0.4 m further to a spot with
     room, then turns; if one side is tight and the other open it side-steps;
     else it stops
+  * swing wide: blocked soon after turning toward new floor (corner in the
+    way), and its map shows the way is clear 35 cm to the side: angle 30 deg
+    away, walk until shifted 35 cm, turn back toward the new floor (max 2x)
   * sensors missing: stand still up to 2 s, then stop; not moving for 10 s:
     stop; turned a full circle still blocked: stop
 
@@ -81,6 +84,7 @@ LIDAR_AHEAD = 0.30                # LiDAR is 0.30 m ahead of the body centre (re
 # really sweep ~0.49 m; the default 0.25 m (set with --turn-room) means it
 # practically always just turns, like the previous owner's code.
 TURN_RADIUS = 0.35
+SWING_SHIFT = 0.35               # swing wide: how far to the side it shifts
 # Self-mask: where the robot's own body can show up, in LiDAR coordinates.
 # Body is behind the LiDAR (centre 0.30 m back, 0.43 m half-length) and 0.47 m
 # wide; ahead of the LiDAR we keep ignoring the first --xmin metres as before.
@@ -1033,6 +1037,12 @@ def run_sensor(a):
             res["room_l"], res["room_r"] = mem.turn_blocked_sides(st["x"], st["y"], st["yaw"], 0.25)
             res["creep"] = (mem.creep_room(st["x"], st["y"], st["yaw"])
                             if res["tb"] >= 2 else None)
+            # swing wide check: how far is it free straight ahead from a spot
+            # 0.35 m to the left / right of here (None = nothing in the way)
+            for nm, sg in (("shift_l", 1), ("shift_r", -1)):
+                px = st["x"] - sg * SWING_SHIFT * math.sin(st["yaw"])
+                py = st["y"] + sg * SWING_SHIFT * math.cos(st["yaw"])
+                res[nm] = mem.front(px, py, st["yaw"])[0]
             # real room to spin: the body's corners sweep ~0.49 m around its centre
             ccx = st["x"] - LIDAR_AHEAD * math.cos(st["yaw"])
             ccy = st["y"] - LIDAR_AHEAD * math.sin(st["yaw"])
@@ -1228,7 +1238,9 @@ class Brain:
             side_free = max((rays[dg][1] for dg in ((45, 90) if want > 0 else (-45, -90)) if dg in rays),
                             default=9.0)
             if side_free >= 0.8:
+                # remember that way, to swing wide around a corner if needed
                 self.turn_target = None
+                self.set_goal(m, math.degrees(err))
                 return want
         sc = self.side_scores(m) if m.get("rays") else {}
         l, r = sc.get(1), sc.get(-1)
@@ -1322,14 +1334,19 @@ class Brain:
                                                f"to turn safely")
                 # just turned toward new floor and a corner is in the way: swing wide
                 # (angle away from it, walk on until the way there is clear, turn back)
-                if self.goal_xy is not None and self.goal_tries < 2:
+                rel_goal = (math.degrees(wrap(self.goal_h - m["yaw"]))
+                            if self.goal_h is not None else 999.0)
+                if (self.goal_xy is not None and self.goal_tries < 2 and abs(rel_goal) < 35
+                        and d >= 0.6):                              # not when already very close
                     self.goal_tries += 1
-                    if side != 0:
-                        sd = -side
-                    else:
-                        fl, fr = self.ray_free(m, 30) or 0.0, self.ray_free(m, -30) or 0.0
-                        sd = 1 if fl > fr else -1
-                    if (self.ray_free(m, sd * 30) or 0.0) >= 1.0:
+                    sd = 0
+                    for cand in ((-side, side) if side != 0 else (1, -1)):
+                        lane = m.get("shift_l" if cand > 0 else "shift_r", 0.0)
+                        lane_ok = lane is None or lane >= 1.5          # clear 1.5 m past the corner
+                        if lane_ok and (self.ray_free(m, cand * 30) or 0.0) >= 0.9:
+                            sd = cand
+                            break
+                    if sd != 0:
                         self.swing, self.swing_dir = "out", sd
                         self.start_turn(m, sd, 30)
                         self.blocked = 0
@@ -1434,8 +1451,9 @@ class Brain:
             # floor is clear (a robot-wide strip, 1.2 m), at most 0.8 m
             gone = math.hypot(m["x"] - self.swing_from[0], m["y"] - self.swing_from[1])
             rel = math.degrees(wrap(self.goal_h - m["yaw"]))
-            gf = self.ray_free(m, rel)
-            done = (gf is not None and gf >= 1.2 and gone >= 0.15) or gone >= 0.8 or d < a.stop
+            dx, dy = m["x"] - self.swing_from[0], m["y"] - self.swing_from[1]
+            lat = abs(-math.sin(self.goal_h) * dx + math.cos(self.goal_h) * dy)   # sideways from the old lane
+            done = lat >= SWING_SHIFT or gone >= 0.9 or d < a.stop
             if now - self.prog_t > 12.0 and gone < 0.03:
                 done = True
             if done:
