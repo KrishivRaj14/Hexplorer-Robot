@@ -39,3 +39,22 @@ Its map is saved to ~/warehouse_map.png.
 Prints "PERSON? 2.1 m +15 deg" for every person-shaped thing (0.15-0.8 m wide,
 top 1.3-2.0 m, a column, wider than a pole at chest height, not touching
 anything else). Picture: http://192.168.1.10:8081
+
+## explore.py: cover the whole floor by following a planned path
+
+    cd $HOME\hexapod-code; git pull; scp -O wander.py explore.py people_check.py cam_sender.py cam_receiver.py robot_start.sh robot@192.168.1.10:~/
+    bash ~/robot_start.sh --explore --minutes 20
+
+Page: http://192.168.1.10:8080 - green = covered, yellow = floor it still has to go
+to, black = walls, blue = planned path, orange = stops, purple = low thing the
+camera saw, red = robot at real size. Saved to ~/explore_map.png.
+
+It plans one chunk (~8 m), follows it, and only changes it when something is in
+the way: stop, look again 1 s, then go around and rejoin. wander.py is unchanged
+but must be on the robot too. It does NOT see stairs going down, or glass.
+
+Camera: cam_sender.py (Jetson) + cam_receiver.py (mini PC) replace the old camera
+programs (always the newest picture). If they give no pictures, robot_start.sh uses
+the old ones; `--old-camera` forces that. Speed and delay: /tmp/hx_camera_fast.log
+
+Tests: sim/sim_ray.py (walls block the view), sim/test_people.py.

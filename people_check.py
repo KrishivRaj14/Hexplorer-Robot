@@ -15,8 +15,12 @@ Every LiDAR frame (the last ~0.5 s of points, straightened with the IMU):
        * a body at chest height (0.9-1.4 m): at least 0.2 m wide (not a pole)
        * on its own: no other blob within 0.3 m (not part of a wall/shelf)
      No movement needed - someone standing still counts too.
-  Close up (under ~1 m) the LiDAR cannot see a head (it looks up to 52 deg),
-  so the height test is skipped there and it says "close, head not visible".
+  Close up the LiDAR cannot see all of a person: it looks up 52 deg but is
+  tilted ~12 deg forward, so ahead only ~40 deg (at 1 m: up to the waist, at
+  0.5 m: the knees). There it accepts, up to the height it can see:
+       * a body going on out of view ("close, head not visible"), or
+       * two legs: two columns 5-30 cm wide, 0.12-0.55 m apart ("two legs")
+       * someone it recognised further away who walked closer ("followed")
 
 Person-shaped things that are not people (coat stand, tall thin lamp) also
 pass - the camera will check those later (step 2).
@@ -36,11 +40,12 @@ import numpy as np
 
 sys.path.insert(0, os.path.expanduser("~"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from wander import fit_floor, level_rotation, png_bytes, SELF_HALF_WIDTH, SELF_BACK  # noqa: E402
+from wander import (fit_floor, level_rotation, png_bytes, SELF_HALF_WIDTH, SELF_BACK,  # noqa: E402
+                    LIDAR_AHEAD, ROBOT_HALF_LENGTH, ROBOT_HALF_WIDTH)
 
 CELL = 0.10
 H_LO, H_HI = 0.10, 2.30          # heights kept (above the floor)
-R_MIN, R_MAX = 0.40, 8.0         # distance kept (from the LiDAR)
+R_MIN, R_MAX = 0.35, 8.0         # distance kept (from the LiDAR)
 WIDTH_MIN, WIDTH_MAX = 0.15, 0.80
 LENGTH_MAX = 0.90
 TOP_MIN, TOP_MAX = 1.30, 2.00
@@ -71,9 +76,48 @@ def blobs(cells):
     return out
 
 
-def detect_people(p, lidar_h):
+def view_limit(R):
+    """How far up (deg from level) the tilted LiDAR sees, for every 5 deg of
+    direction: the tilt lowers it ahead and raises it behind."""
+    az = np.radians(np.arange(-180, 180, 5))
+    el = np.radians(np.arange(85, -10, -1))
+    A, E = np.meshgrid(az, el, indexing="ij")
+    v = np.stack([np.cos(E) * np.cos(A), np.cos(E) * np.sin(A), np.sin(E)], -1)
+    seen = np.degrees(np.arcsin(np.clip((v @ R)[..., 2], -1, 1))) <= UP_DEG
+    return np.degrees(el)[np.argmax(seen, axis=1)]
+
+
+class Follow:
+    """Keeps a recognised person while they come so close that only legs show."""
+
+    def __init__(self):
+        self.who = []                         # [x, y, last seen, last recognised by shape]
+
+    def update(self, p, cands, now):
+        for c in cands:
+            near = [q for q in self.who if math.hypot(q[0] - c["x"], q[1] - c["y"]) < 0.8]
+            if near:
+                near[0][:] = [c["x"], c["y"], now, now]
+            elif c["why"] == "person-shaped":
+                self.who.append([c["x"], c["y"], now, now])
+        for q in self.who:
+            if q[3] == now or math.hypot(q[0], q[1]) > 1.8:
+                continue
+            k = (np.hypot(p[:, 0] - q[0], p[:, 1] - q[1]) < 0.45) & (p[:, 2] > 0.2) & (p[:, 2] < H_HI)
+            k &= ~((np.abs(p[:, 1]) < SELF_HALF_WIDTH + 0.05) & (p[:, 0] > -SELF_BACK - 0.4) & (p[:, 0] < 0.25))
+            if k.sum() >= 15:
+                q[0], q[1] = float(p[k, 0].mean()), float(p[k, 1].mean())
+                q[2] = now
+                cands.append(dict(x=q[0], y=q[1], dist=math.hypot(q[0], q[1]),
+                                  bearing=math.degrees(math.atan2(q[1], q[0])), width=0.0, length=0.0,
+                                  top=float(np.percentile(p[k, 2], 97)), why="followed: recognised further away"))
+        self.who = [q for q in self.who if now - q[2] < 1.5 and now - q[3] < 30.0]
+        return cands
+
+
+def detect_people(p, lidar_h, up=None):
     """p: (N, 3) LEVEL points in the LiDAR frame (x ahead, y left), z = height
-    ABOVE THE FLOOR. lidar_h: LiDAR height above the floor.
+    ABOVE THE FLOOR. lidar_h: LiDAR height above the floor. up: view_limit().
     Returns (candidates, rejected): dicts with x, y, dist, bearing (deg, +left),
     width, length, top, why."""
     r = np.hypot(p[:, 0], p[:, 1])
@@ -93,7 +137,7 @@ def detect_people(p, lidar_h):
         for c in grp:
             owner[c] = g
     reach = int(math.ceil(ALONE / CELL))
-    cands, rej = [], []
+    cands, rej, legs = [], [], []
     for g, grp in enumerate(groups):
         idx = np.concatenate([cells[c] for c in grp])
         pts = q[idx]
@@ -113,6 +157,16 @@ def detect_people(p, lidar_h):
         info = dict(x=float(ctr[0]), y=float(ctr[1]), dist=dist,
                     bearing=float(math.degrees(math.atan2(ctr[1], ctr[0]))),
                     width=width, length=length, top=float(np.percentile(pts[:, 2], 97)), why="")
+        updeg = UP_DEG if up is None else float(up[int((info["bearing"] + 180) // 5) % 72])
+        see_up_to = lidar_h + (dist - 0.10) * math.tan(math.radians(min(updeg, 80)))
+        # close up: could this be one leg? (a thin column going on out of view)
+        if see_up_to < 1.15 and dist < 1.6:
+            real = max(np.percentile(pts[:, 0], 95) - np.percentile(pts[:, 0], 5),
+                       np.percentile(pts[:, 1], 95) - np.percentile(pts[:, 1], 5))
+            low = pts[:, 2].min()
+            if 0.05 <= real <= 0.30 and len(pts) >= 8 and info["top"] > see_up_to - 0.20 and low < see_up_to - 0.25:
+                legs.append(info)
+                continue
         if length > 2.0 or len(grp) > 150:
             continue                                     # walls, shelves: not worth listing
         if width > WIDTH_MAX + 0.05 or length > LENGTH_MAX + 0.05:
@@ -122,15 +176,14 @@ def detect_people(p, lidar_h):
         if max(width, length) < WIDTH_MIN:
             continue                                     # a thin pole / chair leg: not listed
         # can it see this high there? (close up the head is above its view)
-        see_up_to = lidar_h + (dist - 0.15) * math.tan(math.radians(UP_DEG))
         head_seen = see_up_to > TOP_MIN + 0.15
         top = info["top"]
         if head_seen and not (TOP_MIN <= top <= TOP_MAX):
             info["why"] = f"top {top:.2f} m (person: {TOP_MIN}-{TOP_MAX})"
             rej.append(info)
             continue
-        if not head_seen and top < min(see_up_to, TOP_MIN) - 0.25:
-            info["why"] = f"top {top:.2f} m, too short even close up"
+        if not head_seen and top < min(see_up_to, TOP_MIN) - 0.10:      # (a person goes on out of view)
+            info["why"] = f"ends at {top:.2f} m, a person would go on"
             rej.append(info)
             continue
         # a column: points in most 0.2 m height slices from 0.3 m to its top
@@ -148,14 +201,14 @@ def detect_people(p, lidar_h):
         # a body at chest height (0.9-1.4 m): at least 0.2 m wide - a coat
         # stand or a lamp is only a thin pole there
         chest = pts[(pts[:, 2] > 0.9) & (pts[:, 2] < min(1.4, hi))]
-        if hi > 1.0 and len(chest) >= 3:
+        if hi > 1.1 and len(chest) >= 3:
             cw = float(np.ptp((chest[:, :2] - ctr) @ np.array([-ax[1], ax[0]])))
             cl = float(np.ptp((chest[:, :2] - ctr) @ ax))
             if max(cw, cl) < 0.18:
                 info["why"] = f"only {max(cw, cl):.2f} m wide at chest height (a pole?)"
                 rej.append(info)
                 continue
-        elif hi > 1.0:
+        elif hi > 1.1:
             info["why"] = "nothing at chest height"
             rej.append(info)
             continue
@@ -179,6 +232,22 @@ def detect_people(p, lidar_h):
             continue
         info["why"] = "close, head not visible" if not head_seen else "person-shaped"
         cands.append(info)
+    # two legs next to each other, nothing else that looks the same around them
+    used = set()
+    for a in range(len(legs)):
+        for b in range(a + 1, len(legs)):
+            gap = math.hypot(legs[a]["x"] - legs[b]["x"], legs[a]["y"] - legs[b]["y"])
+            around = sum(math.hypot(q_["x"] - legs[a]["x"], q_["y"] - legs[a]["y"]) < 0.9 for q_ in legs)
+            if 0.12 <= gap <= 0.55 and around == 2 and a not in used and b not in used:
+                used |= {a, b}
+                x, y = (legs[a]["x"] + legs[b]["x"]) / 2, (legs[a]["y"] + legs[b]["y"]) / 2
+                cands.append(dict(x=x, y=y, dist=math.hypot(x, y), bearing=math.degrees(math.atan2(y, x)),
+                                  width=gap + 0.12, length=0.15, top=max(legs[a]["top"], legs[b]["top"]),
+                                  why="close: two legs"))
+    for a in range(len(legs)):
+        if a not in used:
+            legs[a]["why"] = "one thin column (a leg? a pole?)"
+            rej.append(legs[a])
     cands.sort(key=lambda d: d["dist"])
     rej.sort(key=lambda d: d["dist"])
     return cands, rej
@@ -209,9 +278,11 @@ def draw(p, cands, rej, size=480, span=6.0):
             yy, xx = np.ogrid[:size, :size]
             ring = np.abs(np.hypot(xx - u, yy - v) - rr) < 2.0
             img[ring] = col
-    u, v = px(0, 0)                          # the robot
-    img[int(v) - 6:int(v) + 6, int(u) - 4:int(u) + 4] = (60, 100, 220)
-    img[int(v) - 10:int(v) - 6, int(u) - 1:int(u) + 2] = (60, 100, 220)
+    # the robot at its real size (0.86 x 0.47 m; the LiDAR is ahead of its middle)
+    u0, v0 = px(-LIDAR_AHEAD + ROBOT_HALF_LENGTH, ROBOT_HALF_WIDTH)
+    u1, v1 = px(-LIDAR_AHEAD - ROBOT_HALF_LENGTH, -ROBOT_HALF_WIDTH)
+    img[int(v0):int(v1) + 1, int(u0):int(u1) + 1] = (60, 100, 220)
+    img[int(v0):int(v0) + 5, int(u0):int(u1) + 1] = (20, 40, 120)          # its nose
     return img
 
 
@@ -236,7 +307,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>people check</
 td{padding:2px 10px}</style></head><body>
 <h3>People check - the robot does not move</h3>
 <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
-<div><b>LiDAR, from above</b> (robot in the middle facing up, rings every 1 m)<br>
+<div><b>LiDAR, from above</b> (blue = robot, real size, facing up; rings every 1 m)<br>
 <img id="p" width="480" height="480"></div>
 <div><b>Camera</b> (line = where the LiDAR blob is: green person?, orange no)<br>
 <img id="c" width="480" height="360"></div></div><div id="t"></div>
@@ -246,7 +317,7 @@ async function tick(){
   document.getElementById('c').src='cam.png?'+Date.now();
   try{document.getElementById('t').innerHTML=await (await fetch('list.html?'+Date.now())).text();}catch(e){}
 }
-setInterval(tick,500);tick();
+setInterval(tick,250);tick();
 </script></body></html>"""
 
 
@@ -305,6 +376,7 @@ def main():
                      history=HistoryPolicy.KEEP_LAST, depth=2)
     rng = np.random.default_rng(1)
     imu = {"acc": None, "t": 0.0}
+    follow = Follow()
     frames = []                       # last few frames (robot standing still)
     st = {"coef": None, "png": None, "html": "", "last_print": 0.0}
     threading.Thread(target=serve, args=(st,), daemon=True).start()
@@ -339,7 +411,8 @@ def main():
         a, b, c = st["coef"]
         h = p[:, 2] - (a * p[:, 0] + b * p[:, 1] + c)
         pl = np.c_[p[:, :2], h]
-        cands, rej = detect_people(pl, -c)
+        cands, rej = detect_people(pl, -c, view_limit(R) if R is not None else None)
+        cands = follow.update(pl, cands, now)
         info = (f"LiDAR {-c:.2f} m above the floor, {'IMU-levelled' if R is not None else 'NO IMU'}, "
                 f"{len(p)} points")
         st["png"] = png_bytes(draw(pl, cands, rej))

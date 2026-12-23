@@ -8,6 +8,8 @@
 #   bash ~/robot_start.sh --no-camera         # LiDAR only
 #   bash ~/robot_start.sh --restart-sensors   # restart the sensors even if they work
 #   bash ~/robot_start.sh --stop-sensors      # just turn all sensors off, then quit
+#   bash ~/robot_start.sh --explore           # explore.py: map, planned path, cover all floor
+#   bash ~/robot_start.sh --old-camera        # use the previous owner's (slower) camera programs
 #   bash ~/robot_start.sh --warehouse         # run the simple warehouse.py instead of wander.py
 #   bash ~/robot_start.sh --people            # people_check.py: find people with the LiDAR (no moving)
 #
@@ -26,6 +28,7 @@ JETSON=robot@192.168.1.20
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=5"
 USE_CAMERA=1
 RESTART=0
+OLD_CAMERA=0
 STOP_ONLY=0
 SCRIPT=wander.py
 WANDER_ARGS=()
@@ -33,6 +36,8 @@ for a in "$@"; do
     case "$a" in
         --restart-sensors) RESTART=1 ;;
         --stop-sensors)    STOP_ONLY=1 ;;
+        --explore)         SCRIPT=explore.py ;;
+        --old-camera)      OLD_CAMERA=1 ;;
         --warehouse)       SCRIPT=warehouse.py ;;
         --people)          SCRIPT=people_check.py ;;
         --no-camera)       USE_CAMERA=0; WANDER_ARGS+=("$a") ;;
@@ -76,7 +81,22 @@ has_data() {   # has_data SECONDS TOPIC
 
 stop_camera() {
     stop_bg camera_rx depth_bridge_receiver.py
-    $SSH -n $JETSON 'pkill -f realsense_depth_tcp_publisher.py' 2>/dev/null
+    stop_bg camera_fast cam_receiver.py
+    $SSH -n $JETSON 'pkill -f "[c]am_sender.py"; pkill -f "[r]ealsense_depth_tcp_publisher.py"' 2>/dev/null
+}
+# the new camera programs: always the newest picture, no queue
+start_fast_camera() {
+    [ -f ~/cam_sender.py ] && [ -f ~/cam_receiver.py ] || { say "cam_sender.py / cam_receiver.py not on the robot"; return 1; }
+    $SSH $JETSON 'cat > ~/cam_sender.py' < ~/cam_sender.py || return 1
+    $SSH $JETSON 'bash -s' <<'JEOF'
+source /opt/ros/humble/setup.bash
+export LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
+export PYTHONPATH=/usr/local/lib/python3.10/dist-packages:$PYTHONPATH
+setsid nohup python3 ~/cam_sender.py > /tmp/hx_camera.log 2>&1 < /dev/null &
+JEOF
+    start_bg camera_fast "source /opt/ros/humble/setup.bash; \
+        export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp; python3 ~/cam_receiver.py"
+    has_data 20 /camera/depth/image_raw
 }
 stop_lidar() {
     stop_bg fastlio start_fastlio.sh
@@ -136,11 +156,21 @@ fi
 # ---- 3. camera
 if [ "$USE_CAMERA" = 1 ]; then
     say "checking the camera..."
-    if has_data 3 /camera/depth/image_raw; then
+    # the new camera did not work earlier (since boot): stay with the old one
+    [ "$RESTART" = 1 ] && rm -f /tmp/hx_fast_camera_failed
+    [ -f /tmp/hx_fast_camera_failed ] && OLD_CAMERA=1
+    FAST_ON=0; pgrep -f cam_receiver.py > /dev/null && FAST_ON=1
+    if [ "$FAST_ON" != "$OLD_CAMERA" ] && has_data 3 /camera/depth/image_raw; then
         say "camera: already running, OK"
+    elif [ "$OLD_CAMERA" = 0 ] && { say "starting the camera (new, less delay)..."; stop_camera; sleep 2; start_fast_camera; }; then
+        say "camera data: OK"
     else
-        say "not running: starting the camera on the Jetson..."
-        stop_camera
+        [ "$OLD_CAMERA" = 0 ] && {
+            say "the new camera program gave no pictures; its messages:"
+            $SSH -n $JETSON 'tail -5 /tmp/hx_camera.log'; tail -3 /tmp/hx_camera_fast.log 2>/dev/null
+            touch /tmp/hx_fast_camera_failed
+            say "using the old one instead"; }
+        stop_camera; sleep 2
         $SSH $JETSON 'bash -s' <<'JEOF'
 source /opt/ros/humble/setup.bash
 export LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
@@ -168,6 +198,7 @@ else
     source ~/robot_controller_release/ros2_packages/setup.bash
     export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 fi
+[ "$SCRIPT" = wander.py ] || [ "$SCRIPT" = warehouse.py ] || [ -f ~/wander.py ] || fail "~/wander.py is needed too"
 [ -f ~/"$SCRIPT" ] || fail "~/$SCRIPT is not on the robot - copy it over with scp first"
 python3 ~/"$SCRIPT" "${WANDER_ARGS[@]}"
 say "$SCRIPT finished. Sensors are still on (turn off: bash ~/robot_start.sh --stop-sensors)."
