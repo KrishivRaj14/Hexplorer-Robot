@@ -34,7 +34,10 @@ WALKING (20 times a second)
   * walk at 0.18 m/s; slow to 0.12 m/s below 1.2 m; below 0.8 m (two frames
     in a row): stop and turn
   * turn toward the side leading to new floor (else the more open side, away
-    from the obstacle) until 1.2 m ahead is clear, at least 20 deg
+    from the obstacle) only until 1.2 m ahead is clear (at least 20 deg), then
+    walk and decide from there
+  * something comes too close WHILE turning: if the way it points now is free,
+    walk up to 0.6 m on to where there is room, then decide again (no stop)
   * dead end (less than 1 m free at 45 and 90 deg both sides): one 180 deg
     U-turn, then walk on
   * room to turn: nothing within 0.35 m of the body centre (--turn-room); if
@@ -309,7 +312,7 @@ class ObstacleMemory:
         d = np.hypot((k[:, 0] + 0.5) * self.cell - cx, (k[:, 1] + 0.5) * self.cell - cy)
         return int((d - self.half_diag < TURN_RADIUS).sum())
 
-    def creep_room(self, x, y, yaw, max_s=0.40):
+    def creep_room(self, x, y, yaw, max_s=0.60):
         """Too tight to turn here: smallest distance (m) to walk straight ahead so
         the turning circle is clear (e.g. the clutter is behind), or None.
         Prefers a spot with 12 cm to spare (the corners really sweep ~0.49 m)."""
@@ -1288,8 +1291,8 @@ class Brain:
         if l or r:
             ls = (l[0] if l else -9) - (0.3 if side == 1 else 0)
             rs = (r[0] if r else -9) - (0.3 if side == -1 else 0)
-            pick = l if ls >= rs else r
-            self.turn_target = pick[1] if pick[2] > 0.3 else None   # aim at new floor
+            # pick the side; turn only until the way ahead is clear, then walk
+            self.turn_target = None
             return 1 if ls >= rs else -1
         self.turn_target = None
         if side != 0:
@@ -1536,6 +1539,17 @@ class Brain:
         self.prog_xy, self.prog_t = None, now
         deg = abs(math.degrees(self.turned))
         if m.get("tb", 0) >= 2:
+            # something came close while turning: if the way ahead (as it points
+            # now) is free, walk on a bit to where there is room, then go on from there
+            creep = m.get("creep")
+            if creep is not None and d - creep >= 0.30 and self.backups < 4:
+                self.backups += 1
+                self.state, self.creep_from, self.creep_dist, self.blocked = \
+                    "CREEP", (m["x"], m["y"]), creep, 0
+                self.swing, self.turn_target, self.junction_turn, self.uturn = None, None, False, False
+                say(f"Too tight to keep turning after {deg:.0f} deg, but {d:.2f} m free ahead: "
+                    f"walking {creep:.2f} m on, then deciding again")
+                return 0.0, 0.0, 0.0, "stopping", None
             return 0.0, 0.0, 0.0, "", (f"STOPPED: something came within {TURN_RADIUS:.2f} m of the "
                                   f"body while turning, too tight to keep turning")
         if self.uturn and deg >= 200:
