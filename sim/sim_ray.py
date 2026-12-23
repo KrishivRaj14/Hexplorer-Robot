@@ -18,6 +18,11 @@ def ware():
 WORLDS=dict(house=(house(False),[(1,.8,0),(9,.8,math.pi),(5,3.5,-1.57),(4.5,-2,1.57)],[]),
             furn=(house(True),[(1,.8,0),(9,.8,math.pi),(5,2.4,-1.57),(4.5,-2,1.57)],[]),
             low=(house(True),[(1,.8,0),(9,.8,math.pi),(5,2.4,-1.57),(4.5,-2,1.57)],[(3.2,.25,3.55,.6),(7.0,.9,7.3,1.3),(3.4,-1.6,3.7,-1.3)]),
+            # room - 0.8 m wide pathway with a bend - second room; a 0.8 m dead-end on the way
+            thin=([(0,0,4,0),(0,0,0,3.5),(0,3.5,4,3.5),(4,0,4,1.3),(4,2.1,4,3.5),(4,1.3,8,1.3),(4,2.1,7.2,2.1),(8,1.3,8,5),(7.2,2.1,7.2,5),
+                   (7.2,5,5,5),(5,5,5,8.5),(5,8.5,10,8.5),(10,8.5,10,5),(10,5,8,5)]+box(.05,2.6,1.2,3.4),[(1,1,0),(7.5,7,-1.57),(3,1.7,0),(1.5,1.7,3.1)],[]),
+            bend=([(0,0,4,0),(0,0,0,3.5),(0,3.5,4,3.5),(4,0,4,1.3),(4,2.1,4,3.5),(4,1.3,8,1.3),(4,2.1,7,2.1),(8,1.3,8,5),(7,2.1,7,5),
+                   (7,5,5,5),(5,5,5,8.5),(5,8.5,10,8.5),(10,8.5,10,5),(10,5,8,5)]+box(.05,2.6,1.2,3.4),[(1,1,0),(7.5,7,-1.57),(3,1.7,0),(1.5,1.7,3.1)],[]),
             ware=(ware(),[(1.5,1.2,0),(18.7,1.2,3.1),(10,4.2,1.57),(1.5,11,-.5)],[]))
 segs,starts,low=WORLDS[sys.argv[2]]; start=starts[int(sys.argv[3])]; minutes=float(sys.argv[4]); pic=sys.argv[5] if len(sys.argv)>5 else None
 rng=np.random.default_rng(int(sys.argv[6]) if len(sys.argv)>6 else 0)
@@ -51,6 +56,13 @@ a=types.SimpleNamespace(minutes=minutes,speed=.18,slow_speed=.12,turn_rate=.15,s
 R=dict(x=start[0],y=start[1],yaw=start[2],vx=0,wz=0,m=None,nx=0,seq=0,min=9.,at=None,tr=[],cam=[],camn=0,ct=0)
 mem=w.ObstacleMemory(); ex=w.Explorer(); cost=[]
 import time as rt
+if EXP and "FALSECAM" in os.environ:
+    fx,fy=[float(v) for v in os.environ["FALSECAM"].split(",")]; up0=mod.Mapper.update
+    def up1(self,*q):
+        r=up0(self,*q)
+        if not getattr(self,"fc",0) and ft.t-1000>12: self.fc=1; self.cam_cells.update({self.ij(fx+a*.1,fy+b*.1):ft.t for a in range(-2,3) for b in range(-3,4)})
+        return r
+    mod.Mapper.update=up1
 def lid(): return R["x"]+.3*math.cos(R["yaw"]),R["y"]+.3*math.sin(R["yaw"])
 def clear():
     c,s=math.cos(R["yaw"]),math.sin(R["yaw"]); dx,dy=PTS[:,0]-R["x"],PTS[:,1]-R["y"]; bx,by=c*dx+s*dy,-s*dx+c*dy
@@ -115,7 +127,7 @@ for p in tr[::20]:
     d=np.hypot(T[:,0]-p[0],T[:,1]-p[1]); k=np.flatnonzero((d<1.0)&~hit)
     if len(k):
         r=cast(p[0],p[1],np.arctan2(T[k,1]-p[1],T[k,0]-p[0]),S); hit[k[r>d[k]]]=True
-areas=dict(ware=[(3,.2,17,2),(3,3,17,5.5),(3,6.5,17,9),(3,10,17,11.8),(9,0,11,12),(0,0,3,12),(17,0,20,12)]).get(sys.argv[2],[(0,1.8,3.4,5.1),(3.4,1.8,6.8,5.1),(6.8,1.8,10,5.1),(0,-3.5,5,-.2),(5,-3.5,10,-.2),(0,0,5,1.6),(5,0,10,1.6)])
+areas=dict(thin=[(0,0,4,3.5),(4,1.3,7,2.1),(7.2,2.5,8,5),(5,5.2,10,8.5)],bend=[(0,0,4,3.5),(4,1.3,7,2.1),(7,2.5,8,5),(5,5.2,10,8.5)],ware=[(3,.2,17,2),(3,3,17,5.5),(3,6.5,17,9),(3,10,17,11.8),(9,0,11,12),(0,0,3,12),(17,0,20,12)]).get(sys.argv[2],[(0,1.8,3.4,5.1),(3.4,1.8,6.8,5.1),(6.8,1.8,10,5.1),(0,-3.5,5,-.2),(5,-3.5,10,-.2),(0,0,5,1.6),(5,0,10,1.6)])
 inn=sum(bool(((tr[:,0]>q[0]+.2)&(tr[:,0]<q[2]-.2)&(tr[:,1]>q[1]+.2)&(tr[:,1]<q[3]-.2)).any()) for q in areas)
 walk=np.hypot(*np.diff(tr[:,:2],axis=0).T).sum()
 res=[l for l in out.splitlines() if l.startswith("Result")][0][8:80]
