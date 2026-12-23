@@ -302,6 +302,25 @@ class ObstacleMemory:
         d = np.hypot((k[:, 0] + 0.5) * self.cell - cx, (k[:, 1] + 0.5) * self.cell - cy)
         return int((d - self.half_diag < TURN_RADIUS).sum())
 
+    def creep_room(self, x, y, yaw, max_s=0.40):
+        """Too tight to turn here: smallest distance (m) to walk straight ahead so
+        the turning circle is clear (e.g. the clutter is behind), or None.
+        Prefers a spot with 12 cm to spare (the corners really sweep ~0.49 m)."""
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        first = None
+        for k in range(1, int(max_s / 0.05 + 0.5) + 1):
+            st = 0.05 * k
+            px, py = x + st * c, y + st * s_
+            # the strip the body walks through must be clear too
+            fd = self.front(px, py, yaw)[0]
+            if fd is not None and fd < 0.15:
+                break
+            if sum(self.turn_blocked_sides(px, py, yaw, 0.12)) < 2:
+                return st
+            if first is None and self.turn_blocked(px, py, yaw) < 2:
+                first = st
+        return first
+
     def turn_blocked_sides(self, x, y, yaw, extra=0.0):
         """Like turn_blocked, split into (left, right) of the body; extra widens the circle."""
         if not self.cells:
@@ -1010,6 +1029,8 @@ def run_sensor(a):
             res["near_l"], res["near_r"] = mem.side_near(st["x"], st["y"], st["yaw"])
             res["tb_l"], res["tb_r"] = mem.turn_blocked_sides(st["x"], st["y"], st["yaw"])
             res["room_l"], res["room_r"] = mem.turn_blocked_sides(st["x"], st["y"], st["yaw"], 0.25)
+            res["creep"] = (mem.creep_room(st["x"], st["y"], st["yaw"])
+                            if res["tb"] >= 2 else None)
             # real room to spin: the body's corners sweep ~0.49 m around its centre
             ccx = st["x"] - LIDAR_AHEAD * math.cos(st["yaw"])
             ccy = st["y"] - LIDAR_AHEAD * math.sin(st["yaw"])
@@ -1239,6 +1260,15 @@ class Brain:
                     self.backups += 1
                     say(f"OBSTACLE {d:.2f} m, cramped for turning: backing up {a.back:.2f} m first")
                     return 0.0, 0.0, 0.0, "stopping", None
+                creep = m.get("creep")
+                if tight and creep is not None and d - creep >= 0.30 and self.backups < 3:
+                    # 0) the clutter is behind/beside: walk a bit further, then turn there
+                    self.state, self.creep_from, self.creep_dist, self.blocked = \
+                        "CREEP", (m["x"], m["y"]), creep, 0
+                    self.backups += 1
+                    say(f"OBSTACLE {d:.2f} m, too tight to turn here: walking {creep:.2f} m "
+                        f"further where there is room, then turning")
+                    return 0.0, 0.0, 0.0, "stopping", None
                 if tight:
                     # 1) one side tight, the other side clear: step sideways into the clear side
                     tl, tr = m.get("tb_l", 0), m.get("tb_r", 0)
@@ -1349,6 +1379,18 @@ class Brain:
             if now - self.prog_t > 12.0 and moved < 0.03:
                 return 0.0, 0.0, 0.0, "", "STOPPED: side-step is not moving the robot"
             return 0.0, self.side_dir * a.side_speed, 0.0, f"SIDESTEP {moved:.2f} m", None
+
+        if self.state == "CREEP":
+            gone = math.hypot(m["x"] - self.creep_from[0], m["y"] - self.creep_from[1])
+            if gone >= self.creep_dist:
+                self.state, self.blocked = "FORWARD", 2      # turn now
+                say(f"Room to turn after walking {gone:.2f} m further")
+                return 0.0, 0.0, 0.0, "room to turn", None
+            if d < 0.30:
+                return 0.0, 0.0, 0.0, "", f"STOPPED: obstacle {d:.2f} m ahead while moving up to turn"
+            if now - self.prog_t > 12.0 and gone < 0.03:
+                return 0.0, 0.0, 0.0, "", "STOPPED: could not move forward to make room"
+            return a.back_speed, 0.0, 0.0, f"CREEP {gone:.2f} of {self.creep_dist:.2f} m", None
 
         if self.state == "BACKING":
             gone = math.hypot(m["x"] - self.back_from[0], m["y"] - self.back_from[1])
@@ -1619,8 +1661,8 @@ def main():
     ap.add_argument("--sensor", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--minutes", type=float, default=5.0)
     ap.add_argument("--no-camera", action="store_true", help="LiDAR only")
-    ap.add_argument("--speed", type=float, default=0.15)
-    ap.add_argument("--slow-speed", type=float, default=0.10)
+    ap.add_argument("--speed", type=float, default=0.18)
+    ap.add_argument("--slow-speed", type=float, default=0.12)
     ap.add_argument("--turn-rate", type=float, default=0.15, help="rad/s")
     ap.add_argument("--stop", type=float, default=0.8, help="stop and turn below this (m)")
     ap.add_argument("--slow", type=float, default=1.2,
