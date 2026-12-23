@@ -42,9 +42,10 @@ WALKING (20 times a second)
     tight but there is room ahead, it walks up to 0.4 m further to a spot with
     room, then turns; if one side is tight and the other open it side-steps;
     else it stops
-  * swing wide: blocked soon after turning toward new floor (corner in the
-    way), and its map shows the way is clear 35 cm to the side: angle 30 deg
-    away, walk until shifted 35 cm, turn back toward the new floor (max 2x)
+  * wide turn: about to turn toward new floor but a corner is in the way
+    (that way blocked within 1.5 m, clear from a spot 35 cm further out): turn
+    only to 30 deg short of it, walk until 35 cm out, then turn onto it. Same if
+    it gets blocked (0.3 m or more away) soon after turning that way (max 2x)
   * sensors missing: stand still up to 2 s, then stop; not moving for 10 s:
     stop; turned a full circle still blocked: stop
 
@@ -776,7 +777,7 @@ class Explorer:
         for deg in self.DIRS:
             h = yaw + math.radians(deg)
             u, v = math.cos(h), math.sin(h)
-            free = wide = 4.0
+            free = wide = lane_l = lane_r = 4.0
             if len(pw):
                 dx, dy = pw[:, 0] - cx, pw[:, 1] - cy
                 fwd, lat = u * dx + v * dy, -v * dx + u * dy
@@ -787,6 +788,15 @@ class Explorer:
                 selw = fwd[(fwd > 0.05) & (np.abs(lat) < PATH_HALF)]     # as wide as its walking path
                 if len(selw) >= 3:
                     wide = float(min(4.0, np.partition(selw, 2)[2]))
+                # the same direction, but from a spot SWING_SHIFT to its left / right
+                hw = ROBOT_HALF_WIDTH + 0.05
+                for sg in (1, -1):
+                    sl = fwd[(fwd > 0.05) & (np.abs(lat - sg * SWING_SHIFT) < hw)]
+                    if len(sl) >= 3:
+                        if sg > 0:
+                            lane_l = float(min(4.0, np.partition(sl, 2)[2]))
+                        else:
+                            lane_r = float(min(4.0, np.partition(sl, 2)[2]))
             # how much of the floor that way (up to 3 m, within free) is new
             n = new = 0
             for dist in np.arange(0.75, min(free, 3.0) + 1e-6, 0.25):
@@ -795,7 +805,8 @@ class Explorer:
                     n += 1
                     if (int(math.floor(px / self.VCELL)), int(math.floor(py / self.VCELL))) not in self.visited:
                         new += 1
-            rays.append([deg, free - LIDAR_AHEAD, (new / n) if n else 0.0, wide - LIDAR_AHEAD])
+            rays.append([deg, free - LIDAR_AHEAD, (new / n) if n else 0.0, wide - LIDAR_AHEAD,
+                         lane_l - LIDAR_AHEAD, lane_r - LIDAR_AHEAD])
         now = time.time()
         if (self.hint_xy is None or math.hypot(cx - self.hint_xy[0], cy - self.hint_xy[1]) > 1.0
                 or now - self.hint_t > 5.0):
@@ -1225,6 +1236,36 @@ class Brain:
         self.goal_h = wrap(m["yaw"] + math.radians(rel_deg))
         self.goal_xy, self.goal_tries = None, 0
 
+    def ray(self, m, rel_deg):
+        rays = {r_[0]: r_ for r_ in (m.get("rays") or [])}
+        k = int(round(rel_deg / 15.0)) * 15
+        k = ((k + 180) % 360) - 180
+        return rays.get(180 if k == -180 else k)
+
+    def wide_turn_side(self, m, rel):
+        """About to turn rel deg toward new floor. If that way is blocked close by
+        (a corner) but clear from a spot 35 cm further out, return the side to
+        swing to (+1 left / -1 right of the new heading), else 0."""
+        r_ = self.ray(m, rel)
+        if r_ is None or len(r_) < 6 or r_[1] >= 1.5:
+            return 0                                   # clear enough: plain turn
+        sd = -1 if rel > 0 else 1                      # turning left -> swing out to the right
+        lane = r_[4] if sd > 0 else r_[5]
+        if lane >= 1.5 and (self.ray_free(m, rel + sd * 30) or 0.0) >= 1.0:
+            return sd
+        return 0
+
+    def start_swing(self, m, sd, why):
+        """Turn to 30 deg off the new-floor heading (to side sd), walk until 35 cm
+        out, turn back to the new floor."""
+        rel_out = math.degrees(wrap(self.goal_h + sd * math.radians(30) - m["yaw"]))
+        self.swing, self.swing_dir = "out", sd
+        self.start_turn(m, 1 if rel_out > 0 else -1, abs(rel_out))
+        self.blocked = 0
+        say(f"{why}: taking a wide turn (to {abs(rel_out):.0f} deg {'left' if rel_out > 0 else 'right'}, "
+            f"ahead 35 cm, then onto the new floor)")
+        return 0.0, 0.0, 0.0, "stopping", None
+
     def start_turn(self, m, direction, target, junction=True):
         self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
         self.turn_dir, self.turn_target, self.junction_turn = direction, target, junction
@@ -1337,7 +1378,7 @@ class Brain:
                 rel_goal = (math.degrees(wrap(self.goal_h - m["yaw"]))
                             if self.goal_h is not None else 999.0)
                 if (self.goal_xy is not None and self.goal_tries < 2 and abs(rel_goal) < 35
-                        and d >= 0.6):                              # not when already very close
+                        and d >= 0.3):                              # not when already very close
                     self.goal_tries += 1
                     sd = 0
                     for cand in ((-side, side) if side != 0 else (1, -1)):
@@ -1347,17 +1388,19 @@ class Brain:
                             sd = cand
                             break
                     if sd != 0:
-                        self.swing, self.swing_dir = "out", sd
-                        self.start_turn(m, sd, 30)
-                        self.blocked = 0
-                        say(f"OBSTACLE {d:.2f} m on the way to new floor: swinging wide "
-                            f"(a little {'left' if sd > 0 else 'right'}, ahead, then back)")
-                        return 0.0, 0.0, 0.0, "stopping", None
+                        return self.start_swing(m, sd, f"OBSTACLE {d:.2f} m on the way to new floor")
                 self.goal_h = self.goal_xy = None           # give up on that way
                 self.swing = None
                 self.state, self.turned, self.prev_yaw, self.clear = "TURNING", 0.0, m["yaw"], 0
+                had_goal = self.goal_h
                 self.turn_dir = self.choose_dir(m, side)
                 self.blocked = 0
+                if self.goal_h is not None and self.goal_h is not had_goal:
+                    rel = math.degrees(wrap(self.goal_h - m["yaw"]))
+                    sd = self.wide_turn_side(m, rel)
+                    if sd != 0:
+                        return self.start_swing(m, sd, f"OBSTACLE {d:.2f} m, new floor "
+                                                f"{'left' if rel > 0 else 'right'} but a corner is in the way")
                 rays = {r_[0]: r_ for r_ in (m.get("rays") or [])}
                 sides = [rays[dg][1] for dg in (45, 90, -45, -90) if dg in rays]
                 self.uturn = bool(sides) and max(sides) < 1.0
@@ -1404,6 +1447,9 @@ class Brain:
                     self.turn_dir = 1 if err > 0 else -1
                     self.turn_target = abs(math.degrees(err))
                     self.set_goal(m, math.degrees(err))
+                    sd = self.wide_turn_side(m, math.degrees(err))
+                    if sd != 0:
+                        return self.start_swing(m, sd, "EXPLORING: new floor that way but a corner is in the way")
                     say(f"EXPLORING: new floor is {'left' if err > 0 else 'right'} "
                         f"{abs(math.degrees(err)):.0f} deg, turning to it")
                     return 0.0, 0.0, 0.0, "stopping", None
@@ -1453,7 +1499,7 @@ class Brain:
             rel = math.degrees(wrap(self.goal_h - m["yaw"]))
             dx, dy = m["x"] - self.swing_from[0], m["y"] - self.swing_from[1]
             lat = abs(-math.sin(self.goal_h) * dx + math.cos(self.goal_h) * dy)   # sideways from the old lane
-            done = lat >= SWING_SHIFT or gone >= 0.9 or d < a.stop
+            done = lat >= SWING_SHIFT or gone >= 0.9 or d < 0.45     # slow here: 0.45 m is enough
             if now - self.prog_t > 12.0 and gone < 0.03:
                 done = True
             if done:
