@@ -97,6 +97,7 @@ setsid nohup python3 ~/cam_sender.py > /tmp/hx_camera.log 2>&1 < /dev/null &
 JEOF
     start_bg camera_fast "source /opt/ros/humble/setup.bash; \
         export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp; python3 ~/cam_receiver.py"
+    cat ~/cam_sender.py ~/cam_receiver.py | cksum > /tmp/hx_camera_version
     has_data 20 /camera/depth/image_raw
 }
 stop_lidar() {
@@ -161,6 +162,11 @@ if [ "$USE_CAMERA" = 1 ]; then
     [ "$RESTART" = 1 ] && rm -f /tmp/hx_fast_camera_failed
     [ -f /tmp/hx_fast_camera_failed ] && OLD_CAMERA=1
     FAST_ON=0; pgrep -f cam_receiver.py > /dev/null && FAST_ON=1
+    # a newer camera program was copied over: restart the camera only
+    if [ "$FAST_ON" = 1 ] && [ "$(cat ~/cam_sender.py ~/cam_receiver.py | cksum)" != "$(cat /tmp/hx_camera_version 2>/dev/null)" ]; then
+        say "the camera program was updated: restarting the camera once"
+        stop_camera; FAST_ON=0
+    fi
     if [ "$FAST_ON" != "$OLD_CAMERA" ] && has_data 3 /camera/depth/image_raw; then
         say "camera: already running, OK"
     elif [ "$OLD_CAMERA" = 0 ] && { say "starting the camera (new, less delay)..."; stop_camera; sleep 2; start_fast_camera; }; then
