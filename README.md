@@ -36,9 +36,9 @@ Its map is saved to ~/warehouse_map.png.
     scp -O -r hx_vision person_cam.py people_check.py wander.py cam_sender.py cam_receiver.py robot_start.sh robot@192.168.1.10:~/
     bash ~/robot_start.sh --people
 
-Page: http://192.168.1.10:8081
+Page: http://192.168.1.10:8081 - only people in front of the robot (27 deg to each side).
 green PERSON = the camera recognises a human (3 of 5 pictures), distance from the LiDAR;
-blue person? = person-shaped for the LiDAR but outside the camera's view or too dark;
+blue person? = person-shaped for the LiDAR, camera not sure yet or too dark;
 orange no = wrong shape, or the camera looks at it and sees no human.
 The detector (hx_vision: YOLOX-tiny + onnxruntime) runs on the mini PC without internet
 and installs nothing.
