@@ -50,6 +50,8 @@ def run(name, segs, start, minutes=2, picture=None, lowbox=None):
         if hasattr(w,"SWING_SHIFT"):
             for nm,sg in (("shift_l",1),("shift_r",-1)):
                 res[nm]=mem.front(lx-sg*w.SWING_SHIFT*math.sin(R["yaw"]),ly+sg*w.SWING_SHIFT*math.cos(R["yaw"]),R["yaw"])[0]
+        if hasattr(mem,"back_free"): res["back_free"]=mem.back_free(lx,ly,R["yaw"])
+        if hasattr(mem,"turn_reach"): res["reach_l"],res["reach_r"]=mem.turn_reach(lx,ly,R["yaw"])
         res["creep"]=(mem.creep_room(lx,ly,R["yaw"]) if res["tb"]>=2 and hasattr(mem,"creep_room") else None)
         if hasattr(w,"Explorer"):
             ccx,ccy=R["cx"],R["cy"]
