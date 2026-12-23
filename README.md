@@ -36,6 +36,6 @@ Its map is saved to ~/warehouse_map.png.
     scp -O people_check.py robot_start.sh robot@192.168.1.10:~/
     bash ~/robot_start.sh --people
 
-Prints "PERSON? 2.1 m +15 deg" for every person-shaped thing (0.15-0.6 m wide,
+Prints "PERSON? 2.1 m +15 deg" for every person-shaped thing (0.15-0.8 m wide,
 top 1.3-2.0 m, a column, wider than a pole at chest height, not touching
 anything else). Picture: http://192.168.1.10:8081

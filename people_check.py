@@ -9,7 +9,7 @@ Every LiDAR frame (the last ~0.5 s of points, straightened with the IMU):
   2. points 0.1-2.3 m above the floor, 0.4-8 m away, not the robot itself
   3. grouped into blobs (10 cm floor squares that touch)
   4. a blob is a PERSON CANDIDATE if it is shaped like a standing person:
-       * 0.15-0.6 m wide, at most 0.7 m long (seen from above)
+       * 0.15-0.8 m wide, at most 0.9 m long (seen from above)
        * top 1.3-2.0 m above the floor
        * a column: points at most heights from 0.3 m up to its top
        * a body at chest height (0.9-1.4 m): at least 0.2 m wide (not a pole)
@@ -40,8 +40,8 @@ from wander import fit_floor, level_rotation, png_bytes, SELF_HALF_WIDTH, SELF_B
 CELL = 0.10
 H_LO, H_HI = 0.10, 2.30          # heights kept (above the floor)
 R_MIN, R_MAX = 0.40, 8.0         # distance kept (from the LiDAR)
-WIDTH_MIN, WIDTH_MAX = 0.15, 0.60
-LENGTH_MAX = 0.70
+WIDTH_MIN, WIDTH_MAX = 0.15, 0.80
+LENGTH_MAX = 0.90
 TOP_MIN, TOP_MAX = 1.30, 2.00
 ALONE = 0.30                     # nothing else this close (m)
 UP_DEG = 52.0                    # the Mid-360 looks up to 52 deg
