@@ -25,11 +25,12 @@ Every LiDAR frame (the last ~0.5 s of points, straightened with the IMU):
 The CAMERA then checks (person_cam.py, a small neural network, ~5 pictures/s):
   PERSON        green   the camera recognises a human there (3 of the last 5
                         pictures) and the LiDAR gives the distance
-  person?       blue    person-shaped for the LiDAR, but the camera is not sure
-                        yet, too dark, or it is at the edge of its view
+  person?       blue    person-shaped for the LiDAR, but the camera does not look
+                        there (it sees 27 deg to each side), is not sure yet, or
+                        it is too dark
   not a person  orange  the camera looks right at it and sees no human, or
                         the shape is wrong
-Only IN FRONT of the robot, where the camera looks (27 deg to each side).
+All around the robot, up to 4 m away (NEAR).
 Someone the camera is sure about counts even if the LiDAR shape failed (next to
 a wall, sitting, only legs).
 
@@ -62,6 +63,7 @@ UP_DEG = 52.0                    # the Mid-360 looks up to 52 deg
 CAM_FX = 610.0                   # COLOUR camera focal length (px) at 640 wide (the depth one is wider)
 CAM_SIDE = 27.0                  # the colour camera sees this far to each side (deg)
 CAM_AHEAD = 0.05                 # roughly how far the camera is ahead of the LiDAR (m)
+NEAR = 4.0                       # people this close count, all around the robot (m)
 CAM_MIN = 0.45                   # how sure the camera has to be
 
 
@@ -282,8 +284,11 @@ def draw(p, sure, maybe, no, size=480, span=6.0):
         u, v = px(p[k, 0], p[k, 1])
         ok = (u >= 0) & (u < size) & (v >= 0) & (v < size)
         img[v[ok].astype(int), u[ok].astype(int)] = (150, 150, 150)
-    for sg in (1, -1):                       # the area in front that is checked
-        t = np.linspace(0.3, span * 1.4, 900)
+    t = np.linspace(0, 2 * np.pi, 1500)      # people inside this circle count
+    u, v = px(NEAR * np.cos(t), NEAR * np.sin(t))
+    img[v.astype(int), u.astype(int)] = img[v.astype(int), u.astype(int) - 1] = (90, 150, 240)
+    for sg in (1, -1):                       # where the camera looks
+        t = np.linspace(0.3, NEAR, 900)
         u, v = px(CAM_AHEAD + t * math.cos(math.radians(CAM_SIDE)), sg * t * math.sin(math.radians(CAM_SIDE)))
         ok = (u >= 0) & (u < size) & (v >= 0) & (v < size)
         img[v[ok].astype(int), u[ok].astype(int)] = (90, 150, 240)
@@ -308,11 +313,6 @@ GREEN, BLUE, ORANGE = (20, 170, 60), (40, 110, 230), (240, 150, 30)
 def cam_bearing(x, y):
     """Direction (deg, + = left) of a LiDAR position seen from the camera."""
     return math.degrees(math.atan2(y, max(x - CAM_AHEAD, 0.05)))
-
-
-def in_front(c):
-    """Only people in front of the robot count: where the camera looks."""
-    return c["x"] > 0.2 and abs(cam_bearing(c["x"], c["y"])) <= CAM_SIDE
 
 
 def px_to_deg(u, w):
@@ -356,7 +356,8 @@ class Decide:
                     continue
                 r = np.sort(np.hypot(q[:, 0], q[:, 1]))[len(q) // 10]
                 x, y, src = r * math.cos(math.radians(mid)), r * math.sin(math.radians(mid)), None
-            now.append((mid, x, y, src, b[4]))
+            if math.hypot(x, y) <= NEAR:
+                now.append((mid, x, y, src, b[4]))
         for mid, x, y, src, conf in now:                     # 3 of the last 5 pictures
             t = next((t for t in self.seen if abs(t[0] - mid) < 12 and t[4] != n), None) \
                 or next((t for t in self.seen if abs(t[0] - mid) < 12), None)
@@ -388,7 +389,7 @@ class Decide:
                 c["why"] = "camera saw them a moment ago"
                 sure.append(c)
             elif c["x"] < 0.2 or abs(a) > CAM_SIDE - 3:
-                c["why"] = "at the edge of the camera's view (" + c["why"] + ")"
+                c["why"] = "LiDAR only, the camera does not look there (" + c["why"] + ")"
                 maybe.append(c)
             elif not light_ok:
                 c["why"] = "too dark for the camera (" + c["why"] + ")"
@@ -426,7 +427,7 @@ td{padding:2px 10px}</style></head><body>
 <p><b style="color:#14aa3c">green = PERSON</b> &nbsp; <b style="color:#286ee6">blue = maybe</b> &nbsp;
 <b style="color:#f0961e">orange = not a person</b></p>
 <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
-<div><b>LiDAR, from above</b> (filled blue box = robot, real size, facing up; only between the two blue lines is checked; circles every 1 m)<br>
+<div><b>LiDAR, from above</b> (filled blue box = robot, real size, facing up; big blue circle = 4 m, people inside it count; between the two blue lines the camera checks too)<br>
 <img id="p" width="480" height="480"></div>
 <div><b>Camera</b> (box = human recognised, line = where the LiDAR has it)<br>
 <img id="c" width="480" height="360"></div></div><div id="t"></div>
@@ -529,7 +530,7 @@ def main():
         pl = np.c_[p[:, :2], h]
         cands, rej = detect_people(pl, -c, view_limit(R) if R is not None else None)
         cands = follow.update(pl, cands, now)
-        cands, rej = [c_ for c_ in cands if in_front(c_)], [c_ for c_ in rej if in_front(c_)]
+        cands, rej = [c_ for c_ in cands if c_["dist"] <= NEAR], [c_ for c_ in rej if c_["dist"] <= NEAR]
         light = st.get("light")
         sure, maybe, no = decide.update(cands, rej, st.get("boxes"), st.get("cam_n", 0),
                                         light is None or light >= DARK, pl)
