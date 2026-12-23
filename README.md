@@ -11,8 +11,11 @@ Then one SSH window to the mini PC (`ssh robot@192.168.1.10`, password 123):
 
     bash ~/robot_start.sh --minutes 10
 
-It restarts the LiDAR on the Jetson, starts Fast-LIO, the camera and its receiver,
-waits until all data arrives, then runs wander.py. Ctrl+C: the robot lies down,
-then every sensor program it started is stopped. The first run asks once for the
-Jetson password (123) to set up password-free login. Logs: /tmp/hx_*.log.
+It checks each sensor: if it is already sending data it is used as it is, if not
+it is (re)started (LiDAR driver on the Jetson, Fast-LIO, camera + receiver). Then it
+runs wander.py. The sensors STAY ON afterwards, so the next run starts in seconds.
+Ctrl+C: the robot lies down; the sensors keep running.
+`--restart-sensors` restarts them anyway; `--stop-sensors` turns them all off.
+The first run asks once for the Jetson password (123) to set up password-free
+login. Logs: /tmp/hx_*.log.
 Live view: http://192.168.1.10:8080
