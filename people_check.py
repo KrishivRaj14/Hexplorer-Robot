@@ -21,9 +21,10 @@ Every LiDAR frame (the last ~0.5 s of points, straightened with the IMU):
 Person-shaped things that are not people (coat stand, tall thin lamp) also
 pass - the camera will check those later (step 2).
 
-Output: a line per candidate twice a second, and a top-down picture at
-http://192.168.1.10:8081 (green = person candidate, orange = person-sized but
-rejected, with the reason; grey = everything else).
+Output: a line per candidate twice a second, and a page at
+http://192.168.1.10:8081 with: the LiDAR from above (green = person candidate,
+orange = person-sized but rejected; grey = everything else), the camera
+picture with a line where each of those blobs is, and the list with reasons.
 """
 import math
 import os
@@ -45,6 +46,7 @@ LENGTH_MAX = 0.90
 TOP_MIN, TOP_MAX = 1.30, 2.00
 ALONE = 0.30                     # nothing else this close (m)
 UP_DEG = 52.0                    # the Mid-360 looks up to 52 deg
+CAM_FX = 337.0 / 2               # camera focal length (px) in the half-size picture (320 wide)
 
 
 def blobs(cells):
@@ -213,14 +215,35 @@ def draw(p, cands, rej, size=480, span=6.0):
     return img
 
 
+def cam_picture(img, cands, rej):
+    """The camera picture with a line where each LiDAR blob should be
+    (green = person candidate, orange = rejected). Approximate: the camera
+    and the LiDAR are not at exactly the same spot."""
+    img = img.copy()
+    h, w = img.shape[:2]
+    for lst, col in ((rej, (240, 150, 30)), (cands, (20, 200, 60))):
+        for c in lst:
+            if c["x"] <= 0.2:
+                continue                                  # behind: not in the picture
+            u = int(round(w / 2 - CAM_FX * c["y"] / c["x"]))
+            if 2 <= u < w - 2:
+                img[:, u - 1:u + 2] = col
+    return img
+
+
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>people check</title>
 <style>body{font-family:sans-serif;margin:16px}img{border:1px solid #ccc}
 td{padding:2px 10px}</style></head><body>
-<h3>People check (LiDAR) - robot in the middle, facing up, rings every 1 m</h3>
-<img id="p" width="480" height="480"><div id="t"></div>
+<h3>People check - the robot does not move</h3>
+<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
+<div><b>LiDAR, from above</b> (robot in the middle facing up, rings every 1 m)<br>
+<img id="p" width="480" height="480"></div>
+<div><b>Camera</b> (line = where the LiDAR blob is: green person?, orange no)<br>
+<img id="c" width="480" height="360"></div></div><div id="t"></div>
 <script>
 async function tick(){
   document.getElementById('p').src='pic.png?'+Date.now();
+  document.getElementById('c').src='cam.png?'+Date.now();
   try{document.getElementById('t').innerHTML=await (await fetch('list.html?'+Date.now())).text();}catch(e){}
 }
 setInterval(tick,500);tick();
@@ -237,6 +260,13 @@ def serve(state, port=8081):
         def do_GET(self):
             if self.path.startswith("/pic.png"):
                 body, ct = state.get("png") or png_bytes(np.full((10, 10), 255, np.uint8)), "image/png"
+            elif self.path.startswith("/cam.png"):
+                cam = state.get("cam")
+                if cam is None:
+                    body = png_bytes(np.full((240, 320), 200, np.uint8))
+                else:
+                    body = png_bytes(cam_picture(cam, state.get("cands", []), state.get("rej", [])))
+                ct = "image/png"
             elif self.path.startswith("/list.html"):
                 body, ct = state.get("html", "").encode(), "text/html"
             else:
@@ -267,7 +297,7 @@ def main():
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
-    from sensor_msgs.msg import PointCloud2, Imu
+    from sensor_msgs.msg import PointCloud2, Imu, Image
 
     rclpy.init()
     node = Node("people_check")
@@ -313,6 +343,7 @@ def main():
         info = (f"LiDAR {-c:.2f} m above the floor, {'IMU-levelled' if R is not None else 'NO IMU'}, "
                 f"{len(p)} points")
         st["png"] = png_bytes(draw(pl, cands, rej))
+        st["cands"], st["rej"] = cands, rej
         st["html"] = listing(cands, rej, info)
         if now - st["last_print"] > 0.5:
             st["last_print"] = now
@@ -324,6 +355,17 @@ def main():
                 print("nobody" + (f"   (nearest no: {near[0]['dist']:.1f} m, {near[0]['why']})" if near else ""),
                       flush=True)
 
+    def on_color(m):
+        try:
+            img = np.frombuffer(bytes(m.data), dtype=np.uint8).reshape(m.height, m.width, -1)
+            img = img[::2, ::2, :3]
+            if m.encoding.lower().startswith("bgr"):
+                img = img[:, :, ::-1]
+            st["cam"] = np.ascontiguousarray(img)
+        except Exception:  # noqa  (a bad picture must not stop the check)
+            pass
+
+    node.create_subscription(Image, "/camera/color/image_raw", on_color, qos)
     node.create_subscription(Imu, "/livox/imu", on_imu, qos)
     node.create_subscription(PointCloud2, "/livox/lidar", on_cloud, qos)
     print("People check: the robot does not move. Picture: http://192.168.1.10:8081  (Ctrl+C to quit)",
