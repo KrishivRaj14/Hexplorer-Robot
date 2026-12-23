@@ -15,6 +15,10 @@ How it works:
             Still there: go around it and rejoin the same path.
   5. The chunk is finished: plan the next. No yellow left that it can reach: done.
 
+Meets a person within 2.25 m: stops, turns to them, dances 5 s, turns back and
+goes on along the same path (greet.py, dance.py; people_check.py finds them, its
+page is http://192.168.1.10:8081). Off with: robot_start.sh --explore --no-dance
+
 Uses the sensors, live view and safe ending (lie down, damping) of wander.py,
 which must be in the same folder and is not changed.
 
@@ -29,6 +33,8 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dance  # noqa: E402
+import greet  # noqa: E402
 import wander as w  # noqa: E402
 
 CELL = 0.10            # map squares (m)
@@ -490,6 +496,14 @@ class Mapper:
                 self.jammed = not self.moves
             self.move = self.moves[0][0] if self.moves else ("none" if self.jammed else None)
 
+    @staticmethod
+    def greeting(now):
+        try:
+            with open(greet.FLAG) as fh:
+                return 0 <= now - float(fh.read()) < 1.0
+        except (OSError, ValueError):
+            return False
+
     # ---- every LiDAR frame
     def update(self, x, y, yaw, mem, pts):
         now = time.time()
@@ -507,10 +521,14 @@ class Mapper:
         self.add_camera(now)
         if not self.trail or math.hypot(cx - self.trail[-1][0], cy - self.trail[-1][1]) > 0.1:
             self.trail.append((cx, cy))
-        if self.stood is not None and now - self.t0 > 1.5:
+        meeting = self.greeting(now)                 # busy with a person: the path stays as it is
+        if meeting:
+            self.stuck, self.moves, self.move, self.block_t = None, [], None, None
+        elif self.stood is not None and now - self.t0 > 1.5:
             self.think(cx, cy, yaw, now)
         gap, back, rl, rr = self.body_room(cx, cy, yaw, pts)
-        self.tight_spot(cx, cy, yaw, gap, back, rl, rr, now)
+        if not meeting:
+            self.tight_spot(cx, cy, yaw, gap, back, rl, rr, now)
         k = self.at
         ahead = self.route[k: k + 40: 2] + self.route[k + 40:: 10][:5]
         if self.route:
@@ -640,6 +658,8 @@ class Follower:
         self.jam_t = None
         self.note = None
         self.turn_dir = 0
+        self.greeter = greet.Greeter(w.say)
+        _now["greeter"] = self.greeter
 
     def step(self, m, use_cam):
         a, now = self.a, time.time()
@@ -659,6 +679,11 @@ class Follower:
         if m.get("note") != self.note:
             self.note = m.get("note")
             w.say(f"PLAN: {self.note}")
+        g = self.greeter.step(m, m["x"] - w.LIDAR_AHEAD * math.cos(m["yaw"]),
+                              m["y"] - w.LIDAR_AHEAD * math.sin(m["yaw"]), busy=bool(m.get("move")))
+        if g is not None:
+            self.state = "WALK"
+            return 0.0, 0.0, g[0], g[1], None
         if m.get("done"):
             return 0.0, 0.0, 0.0, "", "FINISHED: " + m["note"]
         yaw = m["yaw"]
@@ -754,6 +779,40 @@ def cam_analyze(depth_mm):
     return out
 
 
+_now = {"greeter": None}
+_wander_loop = w.wander_loop
+
+
+def wander_loop(a, link, send, hold, use_cam, node=None, rclpy=None):
+    """wander.py's loop, but while dancing: standing mode + the dance moves."""
+    joy = None
+    if node is not None:
+        from sensor_msgs.msg import Joy
+        joy = node.create_publisher(Joy, "/joy", 1)
+
+    def move(pose=(0.0, 0.0, 0.0, 0.0)):
+        if joy is not None:
+            joy.publish(dance.joy_msg(Joy, node.get_clock().now().to_msg(), pose))
+
+    def send2(state, vx=0.0, wz=0.0, vy=0.0):
+        g = _now["greeter"]
+        if state == 4 and g is not None and g.dance_t is not None:
+            send(3)
+            t = time.time() - g.dance_t
+            move(dance.pose_at(t) if 0 <= t <= dance.SECONDS else (0.0, 0.0, 0.0, 0.0))
+            _now["danced"] = True
+        else:
+            if _now.pop("danced", False):
+                move()                                      # joystick back to the middle
+            send(state, vx, wz, vy)
+
+    def hold2(state, seconds):
+        if _now.pop("danced", False):
+            move()
+        hold(state, seconds)
+    return _wander_loop(a, link, send2, hold2, use_cam, node, rclpy)
+
+
 def view_info(st, a, use_cam):
     d = _view_info(st, a, use_cam)
     if not d["action"].startswith("STOP ("):
@@ -762,7 +821,7 @@ def view_info(st, a, use_cam):
 
 
 def plug_in():
-    w.Explorer, w.Brain = Mapper, Follower
+    w.Explorer, w.Brain, w.wander_loop = Mapper, Follower, wander_loop
     w.lidar_analyze, w.cam_analyze, w.view_info = lidar_analyze, cam_analyze, view_info
     w.__file__ = os.path.abspath(__file__)                    # the sensor helper starts this file
     h = w.VIEW_HTML

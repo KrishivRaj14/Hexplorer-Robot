@@ -40,8 +40,10 @@ Output: a line per candidate twice a second, and a page at
 http://192.168.1.10:8081 with the LiDAR from above, the camera picture (box =
 what the camera recognised, line = where the LiDAR has it) and the list.
 """
+import json
 import math
 import os
+import socket
 import sys
 import threading
 import time
@@ -100,6 +102,14 @@ def view_limit(R):
     v = np.stack([np.cos(E) * np.cos(A), np.cos(E) * np.sin(A), np.sin(E)], -1)
     seen = np.degrees(np.arcsin(np.clip((v @ R)[..., 2], -1, 1))) <= UP_DEG
     return np.degrees(el)[np.argmax(seen, axis=1)]
+
+
+def to_here(xy, a, b):
+    """Points seen from pose a, as seen from pose b (x, y, yaw)."""
+    c, s = math.cos(a[2]), math.sin(a[2])
+    wx, wy = a[0] + c * xy[:, 0] - s * xy[:, 1] - b[0], a[1] + s * xy[:, 0] + c * xy[:, 1] - b[1]
+    c, s = math.cos(b[2]), math.sin(b[2])
+    return np.c_[c * wx + s * wy, -s * wx + c * wy]
 
 
 class Follow:
@@ -527,6 +537,18 @@ def main():
     rng = np.random.default_rng(1)
     imu = {"acc": None, "t": 0.0}
     follow, decide = Follow(), Decide()
+    light_mode = "--light" in sys.argv        # beside explore.py: leave the processor to the walking
+    from nav_msgs.msg import Odometry
+    pose = {"p": None, "t": 0.0}
+    out_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def on_pose(m):
+        q = m.pose.pose.orientation
+        pose["p"] = (m.pose.pose.position.x, m.pose.pose.position.y,
+                     math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
+        pose["t"] = time.time()
+
+    node.create_subscription(Odometry, "/lidar_odometry/pose", on_pose, qos)
     frames = []                       # last few frames (robot standing still)
     st = {"coef": None, "png": None, "html": "", "last_print": 0.0}
     threading.Thread(target=serve, args=(st,), daemon=True).start()
@@ -546,12 +568,24 @@ def main():
         R = level_rotation(imu["acc"]) if (imu["acc"] is not None and now - imu["t"] < 0.5) else None
         if R is not None:
             buf = buf @ R.T.astype(np.float32)
-        frames.append(buf)
+        here = pose["p"] if now - pose["t"] < 0.6 else None
+        frames.append((buf, here))
         del frames[:-5]                                     # ~0.5 s of points
-        if now - st.get("looked", 0) < 0.25:                # 4 times a second is plenty
+        if now - st.get("looked", 0) < (0.35 if light_mode else 0.25):                # 4 times a second is plenty
             return
         st["looked"] = now
-        p = np.vstack(frames)
+        lined = []                                          # older frames, moved to where it stands now
+        for f_, at in frames:
+            if here is not None and at is not None and at != here:
+                f_ = f_.copy()
+                f_[:, :2] = to_here(f_[:, :2], at, here)
+            lined.append(f_)
+        if here is not None and st.get("pose") is not None and follow.who:
+            xy = to_here(np.array([q_[:2] for q_ in follow.who]), st["pose"], here)
+            for q_, v_ in zip(follow.who, xy):
+                q_[0], q_[1] = float(v_[0]), float(v_[1])
+        st["pose"] = here
+        p = np.vstack(lined)
         r = np.hypot(p[:, 0], p[:, 1])
         coef, why = fit_floor(p[(r < 3.5) & (r > 0.4)], rng)
         if coef is not None:
@@ -564,7 +598,7 @@ def main():
         a, b, c = st["coef"]
         h = p[:, 2] - (a * p[:, 0] + b * p[:, 1] + c)
         pl = np.c_[p[:, :2], h]
-        cuts = np.cumsum([len(f_) for f_ in frames])[:-1]
+        cuts = np.cumsum([len(f_) for f_ in lined])[:-1]
         cands, rej = find_people(np.split(pl, cuts), -c, view_limit(R) if R is not None else None)
         cands = follow.update(pl, cands, now)
         cands, rej = [c_ for c_ in cands if c_["dist"] <= NEAR], [c_ for c_ in rej if c_["dist"] <= NEAR]
@@ -587,12 +621,17 @@ def main():
                 f"{len(p)} points")
         st["png"] = png_bytes(draw(pl, sure, maybe, no))
         st["groups"] = (sure, maybe, no)
+        cam_ok = st.get("boxes") is not None and light >= DARK
+        out_sock.sendto(json.dumps(dict(t=now, cam=cam_ok, people=[
+            [round(float(c_["x"]), 2), round(float(c_["y"]), 2), int(any(c_ is q_ for q_ in sure))] for c_ in sure + maybe])).encode(),
+            ("127.0.0.1", 45690))                               # for greet.py
         st["html"] = listing(sure, maybe, no, info)
         if now - st["last_print"] > 0.5:
             st["last_print"] = now
             say = [f"PERSON {c_['dist']:.1f} m {c_['bearing']:+.0f} deg ({c_['why']})" for c_ in sure]
             say += [f"person? {c_['dist']:.1f} m {c_['bearing']:+.0f} deg ({c_['why']})" for c_ in maybe]
-            print("  ".join(say) if say else "nobody", flush=True)
+            if not light_mode:
+                print("  ".join(say) if say else "nobody", flush=True)
 
     def on_color(m):
         try:
@@ -608,7 +647,7 @@ def main():
         """Camera check in its own thread, always on the newest picture."""
         try:
             from person_cam import PersonCam
-            net = PersonCam()
+            net = PersonCam(threads=1 if light_mode else 2)
         except Exception as e:  # noqa  (the LiDAR part still works)
             st["cam_state"] = f"OFF ({e})"
             print(f"camera check is off: {e}", flush=True)
@@ -624,7 +663,7 @@ def main():
             k = 640.0 / img.shape[1]
             st["light"], st["cam_ms"] = light, 1000 * (time.time() - t)
             st["cam_n"], st["boxes"] = done, [tuple(v * k for v in b[:4]) + (b[4],) for b in found]
-            time.sleep(max(0.0, 0.15 - (time.time() - t)))
+            time.sleep(max(0.0, (0.3 if light_mode else 0.15) - (time.time() - t)))
     threading.Thread(target=look, daemon=True).start()
 
     node.create_subscription(Image, "/camera/color/image_raw", on_color, qos)

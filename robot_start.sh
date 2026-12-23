@@ -8,7 +8,9 @@
 #   bash ~/robot_start.sh --no-camera         # LiDAR only
 #   bash ~/robot_start.sh --restart-sensors   # restart the sensors even if they work
 #   bash ~/robot_start.sh --stop-sensors      # just turn all sensors off, then quit
-#   bash ~/robot_start.sh --explore           # explore.py: map, planned path, cover all floor
+#   bash ~/robot_start.sh --explore           # explore.py: map, planned path, cover all floor,
+#                                             # dances for people within 2.25 m (--no-dance: off)
+#   bash ~/robot_start.sh --dance             # try the dance alone (--dance --box: boxing)
 #   bash ~/robot_start.sh --old-camera        # use the previous owner's (slower) camera programs
 #   bash ~/robot_start.sh --warehouse         # run the simple warehouse.py instead of wander.py
 #   bash ~/robot_start.sh --people            # people_check.py: find people with the LiDAR (no moving)
@@ -29,6 +31,7 @@ JETSON=robot@192.168.1.20
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=5"
 USE_CAMERA=1
 RESTART=0
+DANCE=1
 OLD_CAMERA=0
 STOP_ONLY=0
 SCRIPT=wander.py
@@ -40,6 +43,8 @@ for a in "$@"; do
         --explore)         SCRIPT=explore.py ;;
         --old-camera)      OLD_CAMERA=1 ;;
         --warehouse)       SCRIPT=warehouse.py ;;
+        --dance)           SCRIPT=dance.py ;;
+        --no-dance)        DANCE=0 ;;
         --people)          SCRIPT=people_check.py ;;
         --no-camera)       USE_CAMERA=0; WANDER_ARGS+=("$a") ;;
         *)                 WANDER_ARGS+=("$a") ;;
@@ -219,6 +224,17 @@ if [ "$SCRIPT" = people_check.py ] && [[ " ${WANDER_ARGS[*]} " == *" --stand "* 
     ( source ~/robot_controller_release/ros2_packages/setup.bash
       export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
       exec python3 ~/stand_hold.py )
+elif [ "$SCRIPT" = explore.py ] && [ "$DANCE" = 1 ]; then
+    # people_check.py finds the people, with low priority: walking comes first
+    for f in people_check.py person_cam.py greet.py dance.py; do
+        [ -f ~/$f ] || fail "~/$f is not on the robot - copy all files over with scp first"
+    done
+    ( export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp; exec nice -n 10 python3 ~/people_check.py --light ) > /tmp/hx_people.log 2>&1 &
+    PEOPLE=$!
+    trap : INT
+    trap 'kill $PEOPLE 2>/dev/null' EXIT
+    say "people page: http://192.168.1.10:8081"
+    python3 ~/explore.py "${WANDER_ARGS[@]}"
 else
     python3 ~/"$SCRIPT" "${WANDER_ARGS[@]}"
 fi

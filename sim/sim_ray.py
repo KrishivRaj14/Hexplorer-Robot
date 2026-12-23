@@ -84,12 +84,33 @@ def sense():
         if EXP: mod._cam.update(n=mod._cam["n"]+1,t=now,strips=st)
     q=rt.time(); res.update(ex.update(lx,ly,w.wrap(yw),mem,keep["obst4"])); cost.append(rt.time()-q)
     return res
+if EXP and "PEOPLE" in os.environ:                    # x,y,h (human) or x,y,t (person-shaped thing); ...
+    PP=[(float(q.split(",")[0]),float(q.split(",")[1]),q.split(",")[2]=="h") for q in os.environ["PEOPLE"].split(";")]
+    S=np.vstack([S]+[np.array(box(x-.2,y-.15,x+.2,y+.15)) for x,y,_ in PP]); 
+    for x,y,_ in PP:
+        for a_,b_,c_,d_ in box(x-.2,y-.15,x+.2,y+.15): PTS=np.vstack([PTS,np.c_[np.linspace(a_,c_,14),np.linspace(b_,d_,14)]])
+    mod.greet.FLAG=f"/tmp/simflag_{os.getpid()}"; mod.greet.time=ft
+    class FP:
+        t=0; m=None
+        def get(s):
+            if ft.t-s.t>.35:
+                s.t=ft.t; lx,ly=lid(); yw=R["yaw"]; out=[]
+                for x,y,h in PP:
+                    d=math.hypot(x-lx,y-ly); a=math.atan2(y-ly,x-lx)
+                    if d<4 and cast(lx,ly,np.array([a]),S)[0]>d-.35:
+                        b=w.wrap(a-yw); front=abs(b)<math.radians(26)
+                        if front and not h: continue
+                        out.append([d*math.cos(b)+rng.normal(0,.05),d*math.sin(b)+rng.normal(0,.05),int(front and h)])
+                s.m=dict(t=ft.t,cam=True,people=out)
+            return s.m
+    mod.greet.People=FP
 class L:
     def get(s):
         if ft.t>=R["nx"]: R["seq"]+=1; R["nx"]=ft.t+.15; R["m"]=sense()
         lx,ly=lid(); cs=R.get("cs",(None,ft.t,R["yaw"])); m=dict(R["m"])
         m.update(x=lx,y=ly,yaw=w.wrap(R["yaw"]),pose_t=ft.t,lidar_t=ft.t,seq=R["seq"],cam_t=cs[1],cam_yaw=cs[2],c_front=cs[0],c_side=0,l_mem=False); return m
 def send(state,vx=0,wz=0,vy=0):
+    R.setdefault("st",[]); R["st"].append((ft.t-1000,state,R["yaw"],R["x"],R["y"]))
     if state==4:
         R["vx"]+=(.85*vx-R["vx"])*.2; R["wz"]+=(.9*wz-R["wz"])*.15          # the robot does not stop at once
         c,s=math.cos(R["yaw"]),math.sin(R["yaw"]); R["x"]+=.05*(R["vx"]*c-.85*vy*s); R["y"]+=.05*(R["vx"]*s+.85*vy*c); R["yaw"]+=.05*R["wz"]
@@ -123,3 +144,9 @@ print(f"{os.path.basename(F):12s} {sys.argv[2]} {sys.argv[3]}: rooms/aisles ente
 open(f"/tmp/simlog_{os.path.basename(F)}_{sys.argv[2]}_{sys.argv[3]}.txt","w").write(out)
 if pic and EXP:
     ex.map_t=0; lx,ly=lid(); open(pic,"wb").write(ex.draw(lx,ly,R["yaw"],ft.t+10) or b"")
+
+if "PEOPLE" in os.environ:
+    for l in out.splitlines():
+        if any(k in l for k in ("PERSON","HUMAN","Not a human","They left","Back on")): print("    ",l.strip()[:100])
+    q=[r for r in R["st"] if r[0]>12]; d=[i for i in range(1,len(q)) if q[i][1]==3 and q[i-1][1]==4]
+    print("     dances (standing mode) in the run:",max(len(d)-1,0))
