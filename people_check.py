@@ -55,6 +55,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wander import (fit_floor, level_rotation, png_bytes, SELF_HALF_WIDTH, SELF_BACK,  # noqa: E402
                     LIDAR_AHEAD, ROBOT_HALF_LENGTH, ROBOT_HALF_WIDTH)
 from person_cam import DARK  # noqa: E402
+from greet import in_punch_area  # noqa: E402
 
 CELL = 0.10
 H_LO, H_HI = 0.10, 2.30          # heights kept (above the floor)
@@ -622,7 +623,14 @@ def main():
         st["png"] = png_bytes(draw(pl, sure, maybe, no))
         st["groups"] = (sure, maybe, no)
         cam_ok = st.get("boxes") is not None and light >= DARK
-        out_sock.sendto(json.dumps(dict(t=now, cam=cam_ok, people=[
+        # room for boxing: nearest thing ahead of the nose in the punching area.
+        # Close by (own front legs) only what is higher than the robot counts.
+        nose = pl[:, 0] + LIDAR_AHEAD - ROBOT_HALF_LENGTH
+        z_ = in_punch_area(nose, pl[:, 1]) & (pl[:, 2] > 0.2) & (pl[:, 2] < 1.9) & ((pl[:, 0] > 0.6) | (pl[:, 2] > 0.6))
+        near_, far_ = np.sort(nose[z_]), np.sort(nose[z_ & (nose > 0.5)])
+        front = float(near_[4]) if len(near_) > 4 else 9.0
+        front_far = float(far_[11]) if len(far_) > 11 else 9.0     # beyond the reach of its own punches
+        out_sock.sendto(json.dumps(dict(t=now, cam=cam_ok, front=round(front, 2), far=round(front_far, 2), people=[
             [round(float(c_["x"]), 2), round(float(c_["y"]), 2), int(any(c_ is q_ for q_ in sure))] for c_ in sure + maybe])).encode(),
             ("127.0.0.1", 45690))                               # for greet.py
         st["html"] = listing(sure, maybe, no, info)

@@ -9,7 +9,7 @@
 #   bash ~/robot_start.sh --restart-sensors   # restart the sensors even if they work
 #   bash ~/robot_start.sh --stop-sensors      # just turn all sensors off, then quit
 #   bash ~/robot_start.sh --explore           # explore.py: map, planned path, cover all floor,
-#                                             # dances for people within 2.25 m (--no-dance: off)
+#                                             # boxes for people within 2.25 m (--no-dance: off)
 #   bash ~/robot_start.sh --dance             # try the dance alone (--dance --box: boxing)
 #   bash ~/robot_start.sh --old-camera        # use the previous owner's (slower) camera programs
 #   bash ~/robot_start.sh --warehouse         # run the simple warehouse.py instead of wander.py

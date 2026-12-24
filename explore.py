@@ -15,8 +15,9 @@ How it works:
             Still there: go around it and rejoin the same path.
   5. The chunk is finished: plan the next. No yellow left that it can reach: done.
 
-Meets a person within 2.25 m: stops, turns to them, dances 5 s, turns back and
-goes on along the same path (greet.py, dance.py; people_check.py finds them, its
+Meets a person within 2.25 m: stops, turns to them, boxes (front legs punch; only
+if 0.7 m ahead and 30 deg to each side is clear), turns back and goes on along the
+same path (greet.py, dance.py; people_check.py finds them, its
 page is http://192.168.1.10:8081). Off with: robot_start.sh --explore --no-dance
 
 Uses the sensors, live view and safe ending (lie down, damping) of wander.py,
@@ -380,6 +381,8 @@ class Mapper:
                     out = float(dg - 5)
                     break
             reach.append(out)
+        z = greet.in_punch_area(fx - HL, fy) & ~inside           # room for boxing, on the map
+        self.front = float((fx[z] - HL).min()) - CELL / 2 if z.any() else 9.0
         self.around = np.c_[fx, fy]                    # obstacles near the body, body frame
         return gap, back, reach[0], reach[1]
 
@@ -500,9 +503,10 @@ class Mapper:
     def greeting(now):
         try:
             with open(greet.FLAG) as fh:
-                return 0 <= now - float(fh.read()) < 1.0
+                t, what = fh.read().split()
+                return what if 0 <= now - float(t) < 1.0 else None
         except (OSError, ValueError):
-            return False
+            return None
 
     # ---- every LiDAR frame
     def update(self, x, y, yaw, mem, pts):
@@ -517,11 +521,14 @@ class Mapper:
         self.poses.append((now, x, y, yaw))
         self.poses = [q for q in self.poses if now - q[0] < 3.0]
         self.pts_now = (x, y, yaw, pts)
-        self.add_lidar(x, y, yaw, pts)
-        self.add_camera(now)
+        meeting = self.greeting(now)                 # busy with a person: the path stays as it is
+        if meeting == "box":                         # its own punching legs do not belong on the map
+            self.cam_n = _cam["n"]
+        else:
+            self.add_lidar(x, y, yaw, pts)
+            self.add_camera(now)
         if not self.trail or math.hypot(cx - self.trail[-1][0], cy - self.trail[-1][1]) > 0.1:
             self.trail.append((cx, cy))
-        meeting = self.greeting(now)                 # busy with a person: the path stays as it is
         if meeting:
             self.stuck, self.moves, self.move, self.block_t = None, [], None, None
         elif self.stood is not None and now - self.t0 > 1.5:
@@ -539,7 +546,7 @@ class Mapper:
             self.area = (float(self.covered.sum()) * CELL * CELL, float(yel.sum()) * CELL * CELL)
         return dict(route=[[round(p[0], 2), round(p[1], 2)] for p in ahead], done=self.done,
                     move=self.move, aim=self.aim_point(cx, cy) if self.route else None,
-                    wait=self.block_t is not None and self.block_near, gap=round(gap, 2), back=round(back, 2),
+                    wait=self.block_t is not None and self.block_near, gap=round(gap, 2), back=round(back, 2), front=round(self.front, 2),
                     reach_l=rl, reach_r=rr, note=self.note, n_visited=int(self.area[0] * 4), hint=None)
 
     def think(self, cx, cy, yaw, now):
@@ -683,7 +690,7 @@ class Follower:
                               m["y"] - w.LIDAR_AHEAD * math.sin(m["yaw"]), busy=bool(m.get("move")))
         if g is not None:
             self.state = "WALK"
-            return 0.0, 0.0, g[0], g[1], None
+            return g[0], 0.0, g[1], g[2], None
         if m.get("done"):
             return 0.0, 0.0, 0.0, "", "FINISHED: " + m["note"]
         yaw = m["yaw"]
@@ -784,31 +791,41 @@ _wander_loop = w.wander_loop
 
 
 def wander_loop(a, link, send, hold, use_cam, node=None, rclpy=None):
-    """wander.py's loop, but while dancing: standing mode + the dance moves."""
+    """wander.py's loop, plus what greet.py asks for: stand still, box."""
     joy = None
     if node is not None:
         from sensor_msgs.msg import Joy
         joy = node.create_publisher(Joy, "/joy", 1)
 
-    def move(pose=(0.0, 0.0, 0.0, 0.0)):
+    def stick(pose=(0.0, 0.0, 0.0, 0.0), box=False):
         if joy is not None:
-            joy.publish(dance.joy_msg(Joy, node.get_clock().now().to_msg(), pose))
+            joy.publish(dance.joy_msg(Joy, node.get_clock().now().to_msg(), pose, box))
 
     def send2(state, vx=0.0, wz=0.0, vy=0.0):
         g = _now["greeter"]
-        if state == 4 and g is not None and g.dance_t is not None:
-            send(3)
-            t = time.time() - g.dance_t
-            move(dance.pose_at(t) if 0 <= t <= dance.SECONDS else (0.0, 0.0, 0.0, 0.0))
-            _now["danced"] = True
-        else:
-            if _now.pop("danced", False):
-                move()                                      # joystick back to the middle
+        what, t = g.act() if state == 4 and g is not None else (None, 0.0)
+        if what is None:
+            if _now.pop("stick", False):
+                stick()                                     # joystick back to the middle
             send(state, vx, wz, vy)
+            return
+        _now["stick"] = True
+        if what == "box":                                   # the controller does it by itself: only the
+            _now["boxing"] = True                           # button press (RT + D-pad up), no other command
+            if t < 0.4:
+                stick(box=True)
+            elif t < 0.7:
+                stick()
+        else:
+            _now["boxing"] = False
+            send(3)
+            stick()
 
     def hold2(state, seconds):
-        if _now.pop("danced", False):
-            move()
+        if _now.pop("stick", False):
+            stick()
+        if state == 4 and _now.pop("boxing", False):
+            state = 3                                       # out of boxing: stand, never walk
         hold(state, seconds)
     return _wander_loop(a, link, send2, hold2, use_cam, node, rclpy)
 

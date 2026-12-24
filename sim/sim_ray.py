@@ -90,6 +90,7 @@ if EXP and "PEOPLE" in os.environ:                    # x,y,h (human) or x,y,t (
     for x,y,_ in PP:
         for a_,b_,c_,d_ in box(x-.2,y-.15,x+.2,y+.15): PTS=np.vstack([PTS,np.c_[np.linspace(a_,c_,14),np.linspace(b_,d_,14)]])
     mod.greet.FLAG=f"/tmp/simflag_{os.getpid()}"; mod.greet.time=ft
+    BOX=[]
     class FP:
         t=0; m=None
         def get(s):
@@ -101,7 +102,11 @@ if EXP and "PEOPLE" in os.environ:                    # x,y,h (human) or x,y,t (
                         b=w.wrap(a-yw); front=abs(b)<math.radians(26)
                         if front and not h: continue
                         out.append([d*math.cos(b)+rng.normal(0,.05),d*math.sin(b)+rng.normal(0,.05),int(front and h)])
-                s.m=dict(t=ft.t,cam=True,people=out)
+                c,s_=math.cos(yw),math.sin(yw); dx,dy=PTS[:,0]-lx,PTS[:,1]-ly; ah,sd=c*dx+s_*dy-.13,-s_*dx+c*dy
+                g_=mod._now["greeter"]; z=mod.greet.in_punch_area(ah,sd); fr=ah[z].min() if z.any() else 9.; far=ah[z&(ah>.5)].min() if (z&(ah>.5)).any() else 9.
+                if "INTRUDE" in os.environ and g_.show=="box" and ft.t-g_.show_t>3: far=.6
+                if g_.show=="box": BOX.append((min(fr,9.),abs(math.degrees(w.wrap(math.atan2(g_.target[1]-R["y"],g_.target[0]-R["x"])-yw)))))
+                s.m=dict(t=ft.t,cam=True,people=out,front=fr,far=far)
             return s.m
     mod.greet.People=FP
 class L:
@@ -147,6 +152,5 @@ if pic and EXP:
 
 if "PEOPLE" in os.environ:
     for l in out.splitlines():
-        if any(k in l for k in ("PERSON","HUMAN","Not a human","They left","Back on")): print("    ",l.strip()[:100])
-    q=[r for r in R["st"] if r[0]>12]; d=[i for i in range(1,len(q)) if q[i][1]==3 and q[i-1][1]==4]
-    print("     dances (standing mode) in the run:",max(len(d)-1,0))
+        if any(k in l for k in ("PERSON","HUMAN","Not a human","They left","Back on","BOXING!","clear ahead","too close","into the way","no boxing")): print("    ",l.strip()[:100])
+    print("     nearest thing in the punching area while boxing:", round(min(b[0] for b in BOX),2) if BOX else "never boxed", "| aimed at the person within", round(max(b[1] for b in BOX)) if BOX else "-", "deg")
