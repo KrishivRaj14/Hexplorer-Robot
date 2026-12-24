@@ -69,9 +69,9 @@ Tests: sim/sim_ray.py (walls block the view), sim/test_people.py.
     bash ~/robot_start.sh --dance --box             # try the boxing alone (stands up, boxes, lies down; checks nothing!)
     bash ~/robot_start.sh --explore --minutes 20    # explores; boxes when it meets a person
 
-While exploring, a person within 2.25 m: stop on the path, turn to them, box towards them (Dobot's
+While exploring, a person within 2.25 m and 75 deg left or right of straight ahead: stop on the path, turn to them, box towards them (Dobot's
 boxing mode), turn back, go on along the same path (greet.py). It only boxes if 0.7 m ahead of the
 nose and 30 deg to each side is clear (map, LiDAR, people); if not it backs up to 0.6 m, else
-carries on and tries again further on. Seen only by the LiDAR (beside/behind): it turns so the camera
+carries on and tries again further on. Seen only by the LiDAR (to the side): it turns so the camera
 can look; not a human: carries on. One show per person until they were gone for 60 s.
-`--no-dance` switches it off. Settings at the top of greet.py (NEAR, ROOM, SIDE, AGAIN).
+`--no-dance` switches it off. Settings at the top of greet.py (NEAR, FRONT, ROOM, SIDE, AGAIN).

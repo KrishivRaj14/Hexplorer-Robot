@@ -2,8 +2,9 @@
 
   stop on the path -> turn to them -> box -> turn back -> same path again
 
-  * only people within NEAR (2.25 m), found by people_check.py (LiDAR + camera)
-  * recognised by the camera: go. Only seen by the LiDAR (beside, behind): turn
+  * only people within NEAR (2.25 m) and FRONT (75 deg) left or right of straight
+    ahead, found by people_check.py (LiDAR + camera)
+  * recognised by the camera: go. Only seen by the LiDAR (to the side): turn
     to it first and let the camera look. No human there: carry on, and never
     stop for that thing again.
   * boxing (Dobot's own mode, the front legs punch forward) only if the punching
@@ -22,6 +23,7 @@ import time
 import numpy as np
 
 NEAR = 2.25            # m from the middle of the robot
+FRONT = 75.0           # deg to each side of straight ahead; people beside/behind that are ignored
 AGAIN = 60.0           # s a person has to be gone before they get another show
 ROOM = 0.7             # m that must be clear ahead of the nose for boxing ...
 SIDE = math.radians(30)            # ... and this far to each side
@@ -122,7 +124,8 @@ class Greeter:
         if self.phase is None:
             if busy or not spots:
                 return None
-            new = [p for p in spots if math.hypot(p[0] - cx, p[1] - cy) <= NEAR and not any(
+            new = [p for p in spots if math.hypot(p[0] - cx, p[1] - cy) <= NEAR and abs(math.degrees(wrap(
+                math.atan2(p[1] - cy, p[0] - cx) - yaw))) <= FRONT and not any(
                 math.hypot(p[0] - k[0], p[1] - k[1]) < (1.0 if k[3] != "thing" else 0.6) for k in self.known)]
             sure = [p for p in new if p[2]]
             if not sure:                                   # LiDAR only: must stay for 1 s
