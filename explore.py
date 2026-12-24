@@ -13,7 +13,8 @@ How it works:
   3. FOLLOW it walks exactly that path. The chunk does not change on the way.
   4. BLOCKED something in the way: stop, look again for 1 s. Gone: walk on.
             Still there: go around it and rejoin the same path.
-  5. The chunk is finished: plan the next. No yellow left that it can reach: done.
+  5. The chunk is finished: plan the next. No yellow and no open edge (where the
+            map just ends, e.g. round a bend) left that it can reach: done.
 
 Meets a person within 2.25 m: stops, turns to them, boxes (front legs punch; only
 if 0.7 m ahead and 30 deg to each side is clear), turns back and goes on along the
@@ -43,7 +44,8 @@ RANGE = 8.0            # how far the LiDAR draws the map (m)
 COVER = 2.0            # floor this close to the robot (and in view) counts as covered (m);
                        # 1.0 = every corner, 2.0 = visit each room and pathway once
 CLEAR = 0.30           # path keeps at least this from obstacles (robot half width 0.235)
-SPIN = 0.50            # stops only where it has room to turn round (its corners reach 0.49)
+SPIN = 0.50            # prefers stops where it has room to turn round (its corners reach 0.49)
+THIN_PATCH = 60        # thin pathways (0.65-1 m wide) have less floor: 0.6 m2 is enough there
 COMFORT = 0.70         # ... and prefers this much where there is room
 CHUNK = 8.0            # length of one planned chunk (m)
 MIN_PATCH = 100        # ignore leftover yellow patches smaller than this (squares, 1 m2)
@@ -80,14 +82,14 @@ class Mapper:
         self.free = np.zeros((n, n), bool)          # floor seen
         self.covered = np.zeros((n, n), bool)
         self.cam_cells = {}                         # (i, j) -> time (camera only)
-        self.cam_last, self.cam_n = {}, 0
+        self.cam_last, self.cam_n, self.cam_gone = {}, 0, {}
         self.origin = None
         self.trail = []
         self.route = []                             # the chunk: world points every 10 cm
         self.goals = []                             # its stops
         self.at = 0                                 # where on the route the robot is
         self.bad = []                               # spots it could not reach
-        self.retried = False
+        self.tries = 0
         self.none_since, self.done = None, False
         self.block_t, self.block_near = None, False
         self.area = (0.0, 0.0)
@@ -95,6 +97,7 @@ class Mapper:
         self.poses = []
         self.move, self.moves, self.seg, self.move_t = None, [], None, 0.0
         self.no_side, self.jammed = False, False
+        self.jams, self.nogo = [], []
         self.stuck = None
         self.t0 = None
 
@@ -116,15 +119,19 @@ class Mapper:
         r = np.hypot(pts[:, 0], pts[:, 1]) if len(pts) else np.zeros(0)
         # the network cable shows up just behind the robot: no new obstacles there
         ok = (r < RANGE) & ~((pts[:, 0] < -0.3) & (r < 1.3) & (np.abs(pts[:, 1]) < 0.7)) if len(pts) else r > 0
+        # while turning, a small delay smears far walls: only draw near ones then
+        old = [q for q in self.poses if 0.25 < time.time() - q[0] < 0.8]
+        if old and abs(w.wrap(yaw - old[-1][3])) > math.radians(1.5):
+            ok &= r < 2.0
         p, r = pts[ok], r[ok]
         near = np.full(360, np.inf)
         if len(pts):                                   # (everything blocks the view, cable too)
             b = np.floor(np.degrees(np.arctan2(pts[:, 1], pts[:, 0]))).astype(int) % 360
             np.minimum.at(near, b, np.hypot(pts[:, 0], pts[:, 1]))
-        # nothing seen in a direction (and its neighbours): open for 2.5 m only
+        # nothing came back from a direction: unknown, not open (right next to a
+        # wall the LiDAR cannot see it, and floor would leak through the wall)
         empty = np.isinf(near)
-        wide = empty & np.roll(empty, 1) & np.roll(empty, -1)
-        near = np.where(empty, np.where(wide, 2.5, 0.0), near)
+        near = np.where(empty, 0.0, near)
         i0, j0 = self.ij(x, y)
         k = int(RANGE / CELL)
         a0, a1, b0, b1 = max(i0 - k, 0), min(i0 + k, n), max(j0 - k, 0), min(j0 + k, n)
@@ -147,7 +154,7 @@ class Mapper:
         # it cannot see right around its own body: nothing is erased there
         own = (np.abs(ry) < 0.45) & (rx > -1.3) & (rx < 0.75)
         # erase only what it really sees past (not where nothing came back at all)
-        m = (R < np.where(empty, 0.0, near)[A] - 0.25) & ~own
+        m = (R < np.where(empty, 0.0, near)[A] - 0.12) & ~own
         H[m] = np.maximum(H[m] - 1, 0)
         if len(p):
             wx, wy = x + c * p[:, 0] - s * p[:, 1], y + s * p[:, 0] + c * p[:, 1]
@@ -172,11 +179,13 @@ class Mapper:
         self.cam_n = _cam["n"]
         old = [q for q in self.poses if now - q[0] <= 2.5]
         cells = {}
+        if old:
+            late = 0.2 if _cam["every"] < 0.25 else 1.0
+            _, x_, y_, yaw_ = min(old, key=lambda q: abs(now - late - q[0]))
         if old and max(abs(w.wrap(q[3] - old[-1][3])) for q in old) < math.radians(25):
             # the old camera program is about 1 s late, the fast one 0.2 s: use
             # where the robot was when the picture was taken
-            late = 0.2 if _cam["every"] < 0.25 else 1.0
-            t, x, y, yaw = min(old, key=lambda q: abs(now - late - q[0]))
+            x, y, yaw = x_, y_, yaw_
             for v, an in zip(_cam["strips"], w.strip_angles()):
                 if v is None or v > CAM_FAR:
                     continue
@@ -193,6 +202,21 @@ class Mapper:
                     for dj in (-1, 0, 1):
                         self.cam_cells[(i + di, j + dj)] = now
         self.cam_last = cells
+        # the camera sees floor further than a purple square, straight at it: not there (any more)
+        if old and self.cam_cells:
+            c, s = math.cos(yaw_), math.sin(yaw_)
+            ang = w.strip_angles()
+            for (i, j) in list(self.cam_cells):
+                wx, wy = self.xy(i, j)
+                fx, fy = c * (wx - x_) + s * (wy - y_), -s * (wx - x_) + c * (wy - y_)
+                if not 0.65 < fx < CAM_FAR + 0.1 or self.cam_cells[(i, j)] == now:
+                    continue
+                k = int(np.argmin([abs(math.atan2(fy, fx) - an) for an in ang]))
+                v = _cam["strips"][k]
+                if abs(math.atan2(fy, fx) - ang[k]) < 0.1 and v is not None and v > fx + 0.25:
+                    self.cam_gone[(i, j)] = self.cam_gone.get((i, j), 0) + 1
+                    if self.cam_gone[(i, j)] >= 3:
+                        del self.cam_cells[(i, j)], self.cam_gone[(i, j)]
         for c_ in [c_ for c_, t in self.cam_cells.items() if now - t > CAM_KEEP]:
             del self.cam_cells[c_]
 
@@ -222,11 +246,29 @@ class Mapper:
         gi, gj = np.ogrid[:occ.shape[0], :occ.shape[1]]
         here = np.hypot(gi - si, gj - sj) * CELL
         go = (free & (clr >= CLEAR)) | ((here < 0.5) & ~occ & (clr >= 0.15)) | (here < 0.15)
+        for bx, by in self.nogo:
+            bi, bj = self.ij(bx, by)
+            go &= (np.hypot(gi - (bi - a0), gj - (bj - b0)) * CELL > 0.35) | (here < 0.3)
         for bx, by in self.bad:
             bi, bj = self.ij(bx, by)
             yellow &= np.hypot(gi - (bi - a0), gj - (bj - b0)) * CELL > 0.7
+        # open edges: floor it can walk to where the map just ends (round a bend,
+        # through a door) - unless it has already been right there
+        F = self.free[a0:a1, b0:b1]
+        unk = np.pad(~F & ~(self.hits[a0:a1, b0:b1] > 3), 1)
+        edge = F & ~occ & (unk[2:, 1:-1] | unk[:-2, 1:-1] | unk[1:-1, 2:] | unk[1:-1, :-2])
+        near = np.zeros(occ.shape, bool)
+        for tx, ty in self.trail[::4] + self.trail[-1:]:
+            ti, tj = self.ij(tx, ty)
+            ti, tj, q = ti - a0, tj - b0, 8
+            near[max(ti - q, 0): max(ti + q + 1, 0), max(tj - q, 0): max(tj + q + 1, 0)] = True
+        for bx, by in self.bad:
+            bi, bj = self.ij(bx, by)
+            edge &= np.hypot(gi - (bi - a0), gj - (bj - b0)) * CELL > 0.7
+        edge &= _box_sum(edge, 3) >= 4                     # at least ~0.4 m of open edge
+        edge = go & (_box_sum(edge, 2) > 0) & ~near        # where it can stand next to it
         cost = 1.0 + np.where(clr < COMFORT, 6.0 * (COMFORT - clr) / COMFORT, 0.0)
-        return dict(a0=a0, b0=b0, go=go, cost=cost, clr=clr, yellow=yellow, occ=occ)
+        return dict(a0=a0, b0=b0, go=go, cost=cost, clr=clr, yellow=yellow, occ=occ, edge=edge)
 
     @staticmethod
     def search(W, start, is_goal, extra=0.0, bias=None):
@@ -278,7 +320,7 @@ class Mapper:
     def plan_chunk(self, cx, cy, yaw):
         """Nearest yellow floor, then the nearest from there, ... up to CHUNK m."""
         W = self.window(cx, cy)
-        a0, b0, yellow = W["a0"], W["b0"], W["yellow"].copy()
+        a0, b0, yellow, edge = W["a0"], W["b0"], W["yellow"].copy(), W["edge"].copy()
         gi, gj = np.ogrid[:yellow.shape[0], :yellow.shape[1]]
         si, sj = self.ij(cx, cy)
         cur, head = (si - a0, sj - b0), yaw
@@ -287,8 +329,9 @@ class Mapper:
             # worth a visit: a good patch of yellow around it (big ones first)
             around = _box_sum(yellow, 8)
             leg = None
-            for need in (150, MIN_PATCH):
-                target = yellow & W["go"] & (around >= need) & (W["clr"] >= SPIN)
+            # first where it can turn round, then thin pathways too
+            for need, room in ((150, SPIN), (MIN_PATCH, SPIN), (THIN_PATCH, CLEAR)):
+                target = ((yellow & (around >= need)) | edge) & W["go"] & (W["clr"] >= room)
                 if not target.any():
                     continue
 
@@ -303,7 +346,9 @@ class Mapper:
             length += len(leg) * CELL
             goals.append(self.xy(leg[-1][0] + a0, leg[-1][1] + b0))
             for i, j in leg[::3] + [leg[-1]]:        # this part will be covered on the way
-                yellow &= np.hypot(gi - i, gj - j) * CELL > COVER - 0.1
+                away = np.hypot(gi - i, gj - j) * CELL
+                yellow &= away > COVER - 0.1
+                edge &= away > 1.0
             if len(leg) > 5:
                 head = math.atan2(leg[-1][1] - leg[-6][1], leg[-1][0] - leg[-6][0])
             cur = leg[-1]
@@ -494,6 +539,14 @@ class Mapper:
         if (abs(deg) > 35 and not can) or (gap < 0.20 and (abs(deg) < 12 or not can)):
             if now - self.move_t > 0.5:
                 self.move_t = now
+                # shuffling again and again at the same place: the body does not fit through
+                # there. Treat it as closed and plan without it.
+                self.jams.append((cx, cy))
+                if sum(math.hypot(cx - q[0], cy - q[1]) < 0.6 for q in self.jams) >= 6:
+                    self.nogo.append(p)
+                    self.jams, self.route, self.moves, self.move = [], [], [], None
+                    self.note = "does not fit through here: going somewhere else"
+                    return
                 self.moves = self.shuffle(cx, cy, yaw) or []
                 self.seg = (cx, cy, yaw, now)
                 self.jammed = not self.moves
@@ -522,7 +575,8 @@ class Mapper:
         self.poses = [q for q in self.poses if now - q[0] < 3.0]
         self.pts_now = (x, y, yaw, pts)
         meeting = self.greeting(now)                 # busy with a person: the path stays as it is
-        if meeting == "box":                         # its own punching legs do not belong on the map
+        lying = self.stood is not None and stood is None    # finished, lying down: the camera is too low
+        if meeting == "box" or lying:                # its own punching legs do not belong on the map
             self.cam_n = _cam["n"]
         else:
             self.add_lidar(x, y, yaw, pts)
@@ -576,11 +630,17 @@ class Mapper:
             if self.none_since is None:
                 self.none_since = now
             if now - self.none_since > 4.0:
-                if self.bad and not self.retried:
-                    self.bad, self.retried, self.none_since = [], True, None    # one more try
+                left = self.area[1]
+                if (self.bad or self.cam_cells or self.nogo) and self.tries < 3:
+                    # before giving up: forget the purple things and the skipped
+                    # spots, and look again (real ones come back at once)
+                    self.bad, self.nogo, self.jams, self.none_since, self.tries = [], [], [], None, self.tries + 1
+                    self.cam_cells, self.cam_gone = {}, {}
+                    self.note = "nothing left it can reach: checking the blocked spots again"
                 else:
                     self.done = True
-                    self.note = "everything it can reach is covered"
+                    self.note = (f"done. {left:.0f} m2 of floor it saw is left (yellow): behind gaps under "
+                                 f"{2 * CLEAR + 0.05:.2f} m, or small leftovers")
             return
         if now - getattr(self, "chk_t", 0) < 0.4:
             return
@@ -606,7 +666,7 @@ class Mapper:
 
     # ---- the picture
     def draw(self, x, y, yaw, now, path=None):
-        if self.origin is None or (self.map_png is not None and now - self.map_t < 1.0):
+        if self.origin is None or (self.map_png is not None and now - self.map_t < 0.7):
             return self.map_png
         self.map_t = now
         known = self.free | (self.hits > 3)
@@ -842,6 +902,7 @@ def plug_in():
     w.lidar_analyze, w.cam_analyze, w.view_info = lidar_analyze, cam_analyze, view_info
     w.__file__ = os.path.abspath(__file__)                    # the sensor helper starts this file
     h = w.VIEW_HTML
+    h = h.replace("t-window.lastMap>2000", "t-window.lastMap>700")
     i, j = h.index("<h2>Map of the run"), h.index('<h2 id="stoph">')
     h = h[:i] + h[j:]
     new = ('<h2>Map (<span style="background:#aae2aa">green = covered</span>, '
