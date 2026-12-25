@@ -122,7 +122,7 @@ stop_lidar() {
 # ---- 1. password-free login to the Jetson (once)
 if ! $SSH -n $JETSON true 2>/dev/null; then
     say "one-time setup: password-free login to the Jetson."
-    say "Type the Jetson's password (123) when asked."
+    say "Type the Jetson's password when asked."
     [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519 -q
     ssh-copy-id -o ConnectTimeout=5 -i ~/.ssh/id_ed25519.pub $JETSON >/dev/null || \
         fail "could not log in to the Jetson (192.168.1.20). Is it on?"

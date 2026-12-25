@@ -1,5 +1,5 @@
 #!/bin/bash
-echo "== Jetson (password 123 if asked) =="
+echo "== Jetson (enter the password if asked) =="
 ssh -o ConnectTimeout=5 robot@192.168.1.20 'bash -s' <<'JEOF'
 echo "-- livox processes BEFORE:"; ps -eo pid,etime,cmd | grep -E "livox" | grep -v grep
 echo "-- who holds the 56xxx UDP ports BEFORE:"; ss -lunp | grep -E ":56"

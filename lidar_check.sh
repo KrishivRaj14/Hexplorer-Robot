@@ -1,5 +1,5 @@
 #!/bin/bash
-echo "== Jetson (password 123 if asked) =="
+echo "== Jetson (enter the password if asked) =="
 ssh -o ConnectTimeout=5 robot@192.168.1.20 'bash -s' <<'JEOF'
 CFG=/home/robot/robot_controller_release/ros2_packages/livox_lidar_node/share/livox_lidar_node/config/lidar_parameters.json
 echo "-- Jetson IPs:"; hostname -I

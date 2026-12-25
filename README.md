@@ -1,13 +1,15 @@
 # Hexplorer-Robot
 Detailed overview of Hexplorer Dog project
 
+I used Claude to write the code for this project, but the ideas and the debugging were all mine. I told Claude exactly what I wanted the code to do, and whenever the robot did something wrong, I figured out why it was happening and what needed to change.
+
 ## Run it (one window)
 
 On the laptop, get the newest code onto the robot:
 
     cd $HOME\hexapod-code; git pull; scp -O wander.py robot_start.sh robot@192.168.1.10:~/
 
-Then one SSH window to the mini PC (`ssh robot@192.168.1.10`, password 123):
+Then one SSH window to the mini PC (`ssh robot@192.168.1.10`):
 
     bash ~/robot_start.sh --minutes 10
 
@@ -16,7 +18,7 @@ it is (re)started (LiDAR driver on the Jetson, Fast-LIO, camera + receiver). The
 runs wander.py. The sensors STAY ON afterwards, so the next run starts in seconds.
 Ctrl+C: the robot lies down; the sensors keep running.
 `--restart-sensors` restarts them anyway; `--stop-sensors` turns them all off.
-The first run asks once for the Jetson password (123) to set up password-free
+The first run asks once for the Jetson password to set up password-free
 login. Logs: /tmp/hx_*.log.
 Live view: http://192.168.1.10:8080
 
