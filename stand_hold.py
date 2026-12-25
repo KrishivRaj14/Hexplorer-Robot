@@ -4,7 +4,7 @@ walking height. The robot does NOT walk. Ctrl+C to finish: it lies down
 (BALANCESTAND 3 -> STANDDOWN 1) and goes into damping (0), same order as
 the previous owner's obstacle_avoidance.py sit_down().
 
-  python3 ~/stand_hold.py          # hold until Ctrl+C (max 10 minutes)
+  python3 ~/stand_hold.py          # hold until Ctrl+C (no time limit)
 """
 import signal
 import sys
@@ -57,9 +57,9 @@ def main():
         print("Standing up (about 6 s)...", flush=True)
         for s in (1, 2, 3):
             hold(s, 2.0)
-        print("Standing still. Do your checks. Ctrl+C to lie down.", flush=True)
-        hold(3, 600)                          # BALANCESTAND, max 10 minutes
-        print("10 minutes up.", flush=True)
+        print("Standing still. Ctrl+C to lie down.", flush=True)
+        while True:
+            hold(3, 1.0)                      # BALANCESTAND until Ctrl+C
     except KeyboardInterrupt:
         pass
     finally:

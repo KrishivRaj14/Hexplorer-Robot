@@ -31,6 +31,11 @@ wander.py is unchanged. Copy it over and run it with `--warehouse`:
 
 Its map is saved to ~/warehouse_map.png.
 
+## Just stand still
+
+    scp -O stand_hold.py robot_start.sh robot@192.168.1.10:~/
+    bash ~/robot_start.sh --stand             # stands until Ctrl+C, then lies down; no sensors, no walking
+
 ## People check (LiDAR + camera, robot does not move)
 
     scp -O -r hx_vision person_cam.py people_check.py wander.py cam_sender.py cam_receiver.py robot_start.sh robot@192.168.1.10:~/

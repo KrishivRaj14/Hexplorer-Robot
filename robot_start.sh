@@ -4,6 +4,7 @@
 #
 #   bash ~/robot_start.sh                     # explore for 5 minutes
 #   bash ~/robot_start.sh --minutes 10        # options go on to wander.py
+#   bash ~/robot_start.sh --stand             # ONLY stand still until Ctrl+C (no sensors, no walking)
 #   bash ~/robot_start.sh --check --stand     # stand up and look, no walking
 #   bash ~/robot_start.sh --no-camera         # LiDAR only
 #   bash ~/robot_start.sh --restart-sensors   # restart the sensors even if they work
@@ -14,7 +15,7 @@
 #   bash ~/robot_start.sh --old-camera        # use the previous owner's (slower) camera programs
 #   bash ~/robot_start.sh --warehouse         # run the simple warehouse.py instead of wander.py
 #   bash ~/robot_start.sh --people            # people_check.py: find people with the LiDAR (no moving)
-#   bash ~/robot_start.sh --people --stand    # same, but the robot stands up (never walks; max 10 min)
+#   bash ~/robot_start.sh --people --stand    # same, but the robot stands up (never walks)
 #
 # The sensors STAY ON after wander.py ends, so the next run starts in seconds:
 #   * sensor already sending data -> used as it is
@@ -53,6 +54,15 @@ done
 
 say() { echo "[robot_start] $*"; }
 fail() { say "PROBLEM: $*"; exit 1; }
+
+# --stand on its own: only stand until Ctrl+C, no sensors needed
+if [ $# = 1 ] && [ "$1" = --stand ]; then
+    [ -f ~/stand_hold.py ] || fail "~/stand_hold.py is not on the robot - copy it over with scp first"
+    source /opt/ros/humble/setup.bash
+    source ~/robot_controller_release/ros2_packages/setup.bash
+    export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    exec python3 ~/stand_hold.py
+fi
 
 # start a program in the background, detached (keeps running after this
 # script and the SSH window close); its process group id goes to a .pid file
