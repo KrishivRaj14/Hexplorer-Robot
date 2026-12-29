@@ -616,6 +616,8 @@ def main():
         light = st.get("light")
         sure, maybe, no = decide.update(cands, rej, st.get("boxes"), st.get("cam_n", 0),
                                         light is None or light >= DARK, pl)
+        if "--green" in sys.argv:                 # roam.py: only people the camera is sure of
+            maybe, no = [], []
         cam = st.get("cam_state", "starting") if st.get("boxes") is None else (
             f"on, {st['cam_ms']:.0f} ms per picture, brightness {light:.0f}" + (" TOO DARK" if light < DARK else ""))
         info = (f"Camera check: {cam}. LiDAR {-c:.2f} m above the floor, {'IMU-levelled' if R is not None else 'NO IMU'}, "

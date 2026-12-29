@@ -70,6 +70,8 @@ class Roamer(explore.Mapper):
         out = super().update(x, y, yaw, mem, pts)
         cx, cy = x - w.LIDAR_AHEAD * c, y - w.LIDAR_AHEAD * s
         now = time.time()
+        if len(pts):                                 # the network cable just behind it is no obstacle
+            pts = pts[~((pts[:, 0] < -0.3) & (np.hypot(pts[:, 0], pts[:, 1]) < 1.3) & (np.abs(pts[:, 1]) < 0.7))]
         P = [np.c_[pts[:, 0] + w.LIDAR_AHEAD, pts[:, 1]]] if len(pts) else []     # now
         far = []
         keep = list(mem.cells)                       # seen in the last second
@@ -110,7 +112,8 @@ class Roamer(explore.Mapper):
         z = greet.in_punch_area(P[:, 0] - HL, P[:, 1])            # room for boxing
         z = np.sort(P[z, 0]) - HL
         out.update(front=round(float(z[2]), 2) if len(z) > 2 else 9.0, free=free, wide=wide, gap=round(float(a[2]) - HL, 2) if len(a) > 2 else 9.0,
-                   back=round(float(b[1]) - HL, 2) if len(b) > 1 else 9.0,
+                   back=min(out["back"],     # (map: it is blind right behind itself)
+                                               round(float(b[1]) - HL, 2) if len(b) > 1 else 9.0),
                    reach_l=reach[0], reach_r=reach[1])
         return out
 
@@ -121,9 +124,34 @@ class Boxer(greet.Greeter):
 
     def spots(self, m):
         ppl, cam = super().spots(m)
-        if ppl is not None and self.phase is None:
-            ppl = [q for q in ppl if q[2]]
+        if ppl is not None:
+            ppl = [q for q in ppl if q[2]]                       # green only, also while turning to them
+            if ppl:
+                self.green = (time.time(), ppl)
         return ppl, cam
+
+    def ahead(self, cx, cy, yaw):
+        """Bearing (deg) of a green person up to 3.5 m ahead it has not boxed yet, or None:
+        walk to them instead of dodging them."""
+        t, ppl = self.__dict__.get("green", (0.0, []))
+        for px, py, _ in ppl if time.time() - t < 1.0 else []:
+            b = math.degrees(w.wrap(math.atan2(py - cy, px - cx) - yaw))
+            if math.hypot(px - cx, py - cy) < 3.5 and abs(b) < 45 \
+                    and not any(math.hypot(px - k[0], py - k[1]) < 1.0 for k in self.known):
+                return b
+        return None
+
+    def room(self, m):
+        """Clear space ahead (the person too: 0.7 m to them). The middle of the last 5
+        measurements, so one noisy one does not cancel the boxing."""
+        msg = self.people.get()
+        if msg is None or "front" not in msg:
+            return 0.0
+        if msg["t"] != self.__dict__.get("room_t"):
+            self.room_t = msg["t"]
+            self.last5 = (self.__dict__.get("last5", []) + [msg["front"]])[-5:]
+        near = [p[0] - 0.13 for p in msg["people"] if p[2] and greet.in_punch_area(p[0] - 0.13, p[1])]
+        return min([m.get("front", 0.0), float(np.median(self.last5))] + near)
 
     def step(self, m, cx, cy, busy):
         now = time.time()
@@ -238,7 +266,10 @@ class Driver:
                 return 0.0, 0.0, self.dir * self.turn, f"TURNING to open space, {n:.0f} deg to go", None
 
         # 2. something ahead: new heading, and keep it
-        if way < LOOK_AT and now - self.picked > (1.0 if way < 0.8 else 2.5):
+        to = self.greeter.ahead(x - w.LIDAR_AHEAD * math.cos(yaw), y - w.LIDAR_AHEAD * math.sin(yaw), yaw)
+        if to is not None:
+            self.head, err = w.wrap(yaw + math.radians(to)), to                # a person: go to them
+        elif way < LOOK_AT and now - self.picked > (1.0 if way < 0.8 else 2.5):
             dg = self.open_way(m, False)
             if float(np.interp(dg, DIRS, free)) > way + 0.4:
                 self.head, self.picked, err = w.wrap(yaw + math.radians(dg)), now, dg

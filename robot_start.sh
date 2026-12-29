@@ -238,10 +238,11 @@ if [ "$SCRIPT" = people_check.py ] && [[ " ${WANDER_ARGS[*]} " == *" --stand "* 
       exec python3 ~/stand_hold.py )
 elif { [ "$SCRIPT" = explore.py ] || [ "$SCRIPT" = roam.py ]; } && [ "$DANCE" = 1 ]; then
     # people_check.py finds the people, with low priority: walking comes first
+    GREEN=""; if [ "$SCRIPT" = roam.py ]; then GREEN=--green; fi      # only sure ones
     for f in people_check.py person_cam.py greet.py dance.py; do
         [ -f ~/$f ] || fail "~/$f is not on the robot - copy all files over with scp first"
     done
-    ( export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp; exec nice -n 10 python3 ~/people_check.py --light ) > /tmp/hx_people.log 2>&1 &
+    ( export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp; exec nice -n 10 python3 ~/people_check.py --light $GREEN ) > /tmp/hx_people.log 2>&1 &
     PEOPLE=$!
     trap : INT
     trap 'kill $PEOPLE 2>/dev/null' EXIT
