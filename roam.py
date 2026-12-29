@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""roam.py - for big open spaces: walk straight, and when something is ahead turn
+to the most open side and keep going. No plan, no covering the floor, no boxing.
+
+  bash ~/robot_start.sh --roam --minutes 30
+
+  1. walk straight ahead
+  2. something within 1.5 m ahead: bend to the most open direction while walking
+     (1.5 m wide openings count most, so it stays out of alleys), and keep that heading
+  3. closer than 0.45 m: stop and turn on the spot; no room to turn: back up first
+Only things the LiDAR sees in 3 of 5 pictures count (noise is ignored).
+20 % faster than explore.py. Always ends lying down, like wander.py.
+"""
+import math
+import os
+import sys
+import time
+
+import numpy as np
+
+import explore
+from explore import _cam, _now, greet, w  # noqa: F401  (the simulator uses them)
+
+FASTER = 1.2              # x the speed of explore.py (0.18 -> 0.216 m/s, close to things 0.12 -> 0.144)
+TURN = 0.25               # rad/s
+FAR = 4.0                 # m: how far it looks
+LOOK_AT = 1.5             # m ahead of the nose: closer -> bend to the most open side
+TURN_AT = 0.45            # m ahead of the nose: closer -> turn on the spot
+BLIND = 1.0               # m around the LiDAR where it does not see everything itself
+CAM_KEEP = 25.0           # s: low things only the camera saw
+HL, HW = w.ROBOT_HALF_LENGTH, w.ROBOT_HALF_WIDTH
+DIRS = np.arange(-170, 181, 10)
+
+
+class Roamer(explore.Mapper):
+    """Sensor side: the map picture, plus how far it is free in every direction."""
+
+    def think(self, *a):
+        self.note = "walking to open space"
+
+    def tight_spot(self, *a):
+        self.move = None
+
+    def steady(self, x, y, c, s, pts):
+        """Noise filter: only points that were there in 3 of the last 5 LiDAR
+        pictures (same 10 cm square or the one next to it)."""
+        old = self.__dict__.setdefault("frames", [])
+        if len(pts):
+            i = np.floor((x + c * pts[:, 0] - s * pts[:, 1]) / 0.1).astype(np.int64)
+            j = np.floor((y + s * pts[:, 0] + c * pts[:, 1]) / 0.1).astype(np.int64)
+            key = i * 1000003 + j
+        else:
+            key = np.zeros(0, np.int64)
+        n = np.ones(len(key), int)
+        around = np.array([a * 1000003 + b for a in (-1, 0, 1) for b in (-1, 0, 1)])
+        for f in old:
+            n += np.isin(key, f)
+        old.append(np.unique((np.unique(key)[:, None] + around).ravel()))
+        del old[:-4]
+        return pts[n >= min(3, len(old))]
+
+    def update(self, x, y, yaw, mem, pts):
+        c, s = math.cos(yaw), math.sin(yaw)
+        pts = self.steady(x, y, c, s, pts)
+        out = super().update(x, y, yaw, mem, pts)
+        cx, cy = x - w.LIDAR_AHEAD * c, y - w.LIDAR_AHEAD * s
+        now = time.time()
+        P = [np.c_[pts[:, 0] + w.LIDAR_AHEAD, pts[:, 1]]] if len(pts) else []     # now
+        # remembered (up to 15 s): only what is too close for the LiDAR to see; further
+        # away it must have been seen in the last second, else it was noise or it left
+        far = []
+        keep = [(i, j) for (i, j), e in mem.cells.items() if now - e[0] < 1.0
+                or math.hypot((i + 0.5) * mem.cell - x, (j + 0.5) * mem.cell - y) < BLIND]
+        if keep:
+            far.append((np.array(keep, float) + 0.5) * mem.cell)
+        low = [self.xy(i, j) for (i, j), t in self.cam_cells.items() if now - t < CAM_KEEP]
+        if low:                                                                  # low things (camera)
+            far.append(np.array(low, float))
+        if far:
+            q = np.vstack(far) - [cx, cy]
+            P.append(np.c_[c * q[:, 0] + s * q[:, 1], -s * q[:, 0] + c * q[:, 1]])
+        P = np.vstack(P) if P else np.zeros((0, 2))
+        free, wide = [], []
+        for dg in DIRS:                              # a strip a bit wider than the robot
+            u, v = math.cos(math.radians(dg)), math.sin(math.radians(dg))
+            fwd, lat = u * P[:, 0] + v * P[:, 1], -v * P[:, 0] + u * P[:, 1]
+            k = np.sort(fwd[(fwd > 0.15) & (np.abs(lat) < HW + 0.17)])
+            q = np.sort(fwd[(fwd > 0.15) & (np.abs(lat) < 0.75)])      # 1.5 m wide: no alleys
+            wide.append(round(float(min(q[2], FAR + HL) if len(q) > 2 else FAR + HL) - HL, 2))
+            free.append(round(float(min(k[2], FAR + HL) if len(k) > 2 else FAR + HL) - HL, 2))
+        lane = np.abs(P[:, 1]) < HW + 0.05
+        a, b = np.sort(P[lane & (P[:, 0] > HL - 0.05), 0]), np.sort(-P[lane & (P[:, 0] < -HL + 0.05), 0])
+        N = P[np.hypot(P[:, 0], P[:, 1]) < 0.8]
+        m = 0.06
+        ok = ~((np.abs(N[:, 0]) < HL) & (np.abs(N[:, 1]) < HW))
+        N, reach = N[ok], []
+        was = (np.abs(N[:, 0]) < HL + m) & (np.abs(N[:, 1]) < HW + m)
+        for sg in (1, -1):                           # how far it can turn left / right on the spot
+            r = 180
+            for dg in range(5, 181, 5):
+                ca, sa = math.cos(math.radians(sg * dg)), math.sin(math.radians(sg * dg))
+                X, Y = ca * N[:, 0] + sa * N[:, 1], -sa * N[:, 0] + ca * N[:, 1]
+                g = np.where(was, 0.01, m)           # already very close: must just not touch
+                if ((np.abs(X) < HL + g) & (np.abs(Y) < HW + g)).any():
+                    r = dg - 5
+                    break
+            reach.append(r)
+        out.update(free=free, wide=wide, gap=round(float(a[2]) - HL, 2) if len(a) > 2 else 9.0,
+                   back=round(float(b[1]) - HL, 2) if len(b) > 1 else 9.0,
+                   reach_l=reach[0], reach_r=reach[1])
+        return out
+
+
+class Driver:
+    """Walking side, 20 times a second."""
+
+    def __init__(self, a):
+        self.v = min(a.speed * FASTER, 0.25)
+        self.slow = min(a.slow_speed * FASTER, self.v)
+        self.turn = max(a.turn_rate, TURN)
+        self.a, self.state = a, "FORWARD"
+        self.head = None                 # the heading it keeps (world)
+        self.dir, self.t0, self.picked, self.bad, self.stuck, self.back_xy = 1, 0.0, 0.0, None, None, None
+
+    def open_way(self, m, spot):
+        """Most open direction, degrees from straight ahead."""
+        free, wide = np.array(m["free"]), np.array(m["wide"])
+        sc = wide + 0.4 * free - np.abs(DIRS) / (180.0 if spot else 90.0)
+        sc[np.abs(DIRS) < 30 if spot else (np.abs(DIRS) > 90) | (free < 0.6)] = -99
+        return float(DIRS[int(np.argmax(sc))])
+
+    def step(self, m, use_cam):
+        a, now = self.a, time.time()
+        bad = None if w.pose_ok(m) else "pose lost"
+        if not bad:
+            d, side, src = w.merge(m, use_cam)
+            bad = src if d is None else None if m.get("free") else "no map yet"
+        if bad:
+            self.bad = self.bad or now
+            if now - self.bad > a.grace + 2.0:
+                return 0.0, 0.0, 0.0, "", f"STOPPED: {bad}"
+            return 0.0, 0.0, 0.0, f"waiting: {bad}", None
+        self.bad = None
+        x, y, yaw, gap, rl, rr = m["x"], m["y"], m["yaw"], m["gap"], m["reach_l"], m["reach_r"]
+        if self.head is None:
+            self.head = yaw
+        err = math.degrees(w.wrap(self.head - yaw))
+        free = np.array(m["free"])
+        way = float(np.interp(err, DIRS, free)) if abs(err) < 170 else 0.0     # free along its heading
+        low = src == "camera" and d < 0.65                                     # low thing right in front
+        if self.stuck is None or math.hypot(x - self.stuck[0], y - self.stuck[1]) > 0.15 \
+                or abs(w.wrap(yaw - self.stuck[2])) > 0.35:
+            self.stuck = (x, y, yaw, now)
+        elif now - self.stuck[3] > 30.0:
+            return 0.0, 0.0, 0.0, "", "STOPPED: boxed in, could not move for 30 s"
+
+        if self.state == "BACKING":
+            gone = math.hypot(x - self.back_xy[0], y - self.back_xy[1])
+            if gone < 0.3 and m["back"] > 0.12 and now - self.t0 < 6.0:
+                return -a.back_speed, 0.0, 0.0, f"BACKING UP to make room, {gone:.2f} m", None
+            self.state = "TURNING"
+
+        # 3. too close: turn on the spot to the most open side
+        if self.state == "FORWARD" and (gap < TURN_AT or low):
+            dg = self.open_way(m, True)
+            if low and abs(dg) < 60:
+                dg = -60.0 * side if side else math.copysign(60.0, dg)
+            self.head, self.dir, self.state = w.wrap(yaw + math.radians(dg)), 1 if dg > 0 else -1, "TURNING"
+            err = dg
+            w.say(f"SOMETHING {d if low else gap:.1f} m ahead: turning {'left' if dg > 0 else 'right'}")
+        if self.state == "TURNING":
+            if abs(err) < 8:
+                self.state = "FORWARD"
+                if gap < TURN_AT + 0.1:
+                    self.head = w.wrap(yaw + math.radians(self.open_way(m, True)))
+                    self.state = "TURNING"
+            else:
+                n = err % 360 if self.dir > 0 else -err % 360
+                if n > 300:                                                    # just overshot
+                    self.dir, n = -self.dir, 360 - n
+                room, other = (rl, rr) if self.dir > 0 else (rr, rl)
+                if room < min(n, 15):
+                    if other >= min(360 - n, 179):                             # free the other way round
+                        self.dir = -self.dir
+                    elif m["back"] > 0.2:
+                        self.state, self.back_xy, self.t0 = "BACKING", (x, y), now
+                    elif gap > 0.2:
+                        return a.back_speed, 0.0, 0.0, "no room to turn: a bit ahead first", None
+                    return 0.0, 0.0, 0.0, "", None
+                return 0.0, 0.0, self.dir * self.turn, f"TURNING to open space, {n:.0f} deg to go", None
+
+        # 2. something ahead: new heading, and keep it
+        if way < LOOK_AT and now - self.picked > (1.0 if way < 0.8 else 2.5):
+            dg = self.open_way(m, False)
+            if float(np.interp(dg, DIRS, free)) > way + 0.4:
+                self.head, self.picked, err = w.wrap(yaw + math.radians(dg)), now, dg
+
+        # 1. walk along the heading
+        wz = max(-self.turn, min(self.turn, 1.2 * math.radians(err)))
+        if (rl if wz > 0 else rr) < 20:
+            wz = 0.0                                                           # past the corner first
+        close = gap < 0.9 or src == "camera"
+        return (self.slow if close else self.v), 0.0, float(wz), \
+            f"{'SLOW' if close else 'WALKING'}, {min(gap, FAR):.1f} m free ahead", None
+
+
+def plug_in():
+    w.Explorer, w.Brain = Roamer, Driver
+    w.__file__ = os.path.abspath(__file__)                        # the sensor helper starts this file
+
+
+Mapper = Roamer
+plug_in()
+if __name__ == "__main__":
+    sys.exit(w.main())

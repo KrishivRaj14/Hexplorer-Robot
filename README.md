@@ -33,6 +33,13 @@ wander.py is unchanged. Copy it over and run it with `--warehouse`:
 
 Its map is saved to ~/warehouse_map.png.
 
+## Just walk around and dodge things (roam.py)
+
+    bash ~/robot_start.sh --roam --minutes 30
+
+Steers to the most open direction while it keeps walking; no plan, no covering the floor, no boxing.
+20 % faster than explore.py. Needs wander.py, explore.py, greet.py and dance.py next to it.
+
 ## Just stand still
 
     scp -O stand_hold.py robot_start.sh robot@192.168.1.10:~/

@@ -2,7 +2,7 @@
 import sys, math, types, io, contextlib, signal, importlib.util, os
 import numpy as np
 HERE=os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.dirname(HERE))
-F=os.path.abspath(sys.argv[1]); EXP=os.path.basename(F).startswith("explore")
+F=os.path.abspath(sys.argv[1]); EXP=os.path.basename(F).startswith(("explore","roam"))
 sp=importlib.util.spec_from_file_location("mod",F); mod=importlib.util.module_from_spec(sp); sys.modules["mod"]=mod; sp.loader.exec_module(mod)
 w=mod.w if EXP else mod
 def box(a,b,c,d): return [(a,b,c,b),(c,b,c,d),(c,d,a,d),(a,d,a,b)]
@@ -28,6 +28,11 @@ WORLDS=dict(house=(house(False),[(1,.8,0),(9,.8,math.pi),(5,3.5,-1.57),(4.5,-2,1
             nook=([(-1.3,1.5,1.0,1.5),(1.0,1.5,1.0,-1.6),(1.0,-1.6,-1.1,-1.6),(-1.1,-1.6,-1.1,.6),(-1.1,.6,-3.2,.6),(-1.3,1.5,-2.2,1.5),
                    (-2.2,1.5,-2.2,4.5),(-3.2,.6,-3.2,4.5),(-3.2,4.5,-5,4.5),(-2.2,4.5,0,4.5),(-5,4.5,-5,8),(-5,8,0,8),(0,8,0,4.5)]
                   +box(.45,-.4,.95,.9)+box(-.4,-1.55,.2,-1.1),[(-.35,0,1.45),(-.4,-.2,1.6),(-.3,0,0),(-.35,.3,3.1)],[]),
+            # the user's pictures from the warehouse: wall left, block 1.2 m ahead, open to the right / wall right, open to the left
+            # his map: long alley (1.1 m) at the bottom left, big open hall to the right
+            alley=([(0,0,0,9),(0,9,16,9),(16,9,16,0),(16,0,1.1,0),(1.1,0,1.1,-5),(0,0,0,-5),(0,-5,1.1,-5)]+box(3,2,4,2.6)+box(9,5,10,6),[(.6,1.2,-1.57),(.55,-2,-1.57),(8,3,0)],[]),
+            spotr=(box(-7,-10,9,5)+[(-2.5,.75,1.3,.75),(.1,.75,.1,1.6),(2.2,1.6,3.5,1.7)]+box(1.27,-.87,1.7,.36)+box(1.1,-2.07,1.9,-1.27),[(-.3,0,0)],[]),
+            spotl=(box(-6,-3,9,9)+[(-1.6,-1.6,.6,-.75),(.6,-.75,1.0,-.35)]+box(.75,-.35,.95,.05)+[(.95,-.3,1.45,-.12)],[(-.3,0,0)],[]),
             ware=(ware(),[(1.5,1.2,0),(18.7,1.2,3.1),(10,4.2,1.57),(1.5,11,-.5)],[]))
 segs,starts,low=WORLDS[sys.argv[2]]; start=starts[int(sys.argv[3])]; minutes=float(sys.argv[4]); pic=sys.argv[5] if len(sys.argv)>5 else None
 rng=np.random.default_rng(int(sys.argv[6]) if len(sys.argv)>6 else 0)
@@ -42,6 +47,7 @@ class FT:
     def sleep(s,d): s.t+=d
 ft=FT(); w.time=ft
 if EXP: mod.time=ft
+if hasattr(mod,"explore"): mod.explore.time=ft                 # roam.py uses explore.py's map
 w.STATE_FILE=f"/tmp/simstate_{os.getpid()}"
 def cast(x,y,ang,segs_):
     dx,dy=np.cos(ang)[:,None],np.sin(ang)[:,None]
@@ -75,6 +81,10 @@ def clear():
 def sense():
     lx,ly=lid(); yw=R["yaw"]; an=rng.uniform(-math.pi,math.pi,3000); r=cast(lx,ly,an+yw,world())
     k=np.isfinite(r)&(r<15); r=r[k]+rng.normal(0,.015,k.sum()); an=an[k]
+    if "NOISE" in os.environ:                    # a noisy place: jumpy distances, missing points, spots that are not there
+        k=rng.random(len(r))>.25; r=r[k]+rng.normal(0,.035,k.sum()); an=an[k]
+        for _ in range(rng.poisson(float(os.environ["NOISE"]))):
+            r=np.r_[r,rng.uniform(.65,4)+rng.normal(0,.04,8)]; q_=rng.uniform(-math.pi,math.pi); an=np.r_[an,q_+rng.normal(0,.04,8)]
     P=np.c_[r*np.cos(an),r*np.sin(an),np.full(len(r),.4)].astype(np.float32)
     keep={}; res=w.lidar_analyze(P,a,rng,{"coef":None,"t":0,"src":None},keep); now=ft.t
     mem.add(keep["obst"],lx,ly,yw,now); md,ms=mem.front(lx,ly,yw)
@@ -162,6 +172,8 @@ areas=dict(nook=[(-1.1,-1.6,1,1.5),(-3.2,.6,-1.3,1.5),(-3.2,1.7,-2.2,4.5),(-5,4.
 inn=sum(bool(((tr[:,0]>q[0]+.2)&(tr[:,0]<q[2]-.2)&(tr[:,1]>q[1]+.2)&(tr[:,1]<q[3]-.2)).any()) for q in areas)
 walk=np.hypot(*np.diff(tr[:,:2],axis=0).T).sum()
 res=[l for l in out.splitlines() if l.startswith("Result")][0][8:80]
+st4=[q for q in R["st"] if q[1]==4]; still=sum(math.hypot(q[3]-p[3],q[4]-p[4])<.002 and abs(q[2]-p[2])<.002 for p,q in zip(st4,st4[1:]))/20
+print(f"standing still {still:4.0f} s |",end=" ")
 print(f"{os.path.basename(F):12s} {sys.argv[2]} {sys.argv[3]}: rooms/aisles entered {inn}/{len(areas)} | within 1 m {100*hit.mean():3.0f}% | walked {walk:5.1f} m in {(ft.t-1000)/60:.1f} min | closest {R['min']:.2f} m at {R['at']} | think max {max(cost)*1000:.0f} ms avg {np.mean(cost)*1000:.0f} | {res}")
 open(f"/tmp/simlog_{os.path.basename(F)}_{sys.argv[2]}_{sys.argv[3]}.txt","w").write(out)
 if pic and EXP:
