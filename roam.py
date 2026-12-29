@@ -3,7 +3,8 @@
 to the most open side and keep going. No plan, no covering the floor. When it meets
 a person it stops, turns to them, boxes, and walks on.
 
-  bash ~/robot_start.sh --roam --minutes 30
+  bash ~/robot_start.sh --roam                # until Ctrl+C
+  bash ~/robot_start.sh --roam --minutes 10   # or for a while
 
   1. walk straight ahead
   2. something within 1.5 m ahead: bend to the most open direction while walking
@@ -371,8 +372,23 @@ def cam_analyze(depth_mm):
     return dict(c_front=best, c_side=side, c_strips=strips)
 
 
+_loop = w.wander_loop
+
+
+def wander_loop(a, *rest, **kw):
+    """No time limit, unless --minutes is given (then exactly that, also over 30)."""
+    a.minutes = float("inf")
+    for i, q in enumerate(sys.argv):
+        if q.startswith("--minutes"):
+            a.minutes = max(0.2, float(q.split("=")[1] if "=" in q else sys.argv[i + 1]))
+    if a.minutes == float("inf"):
+        w.say("No time limit: it walks until Ctrl+C (or LT + B on the gamepad).")
+    return _loop(a, *rest, **kw)
+
+
 def plug_in():
     w.Explorer, w.Brain, w.cam_analyze = Roamer, Driver, cam_analyze
+    w.wander_loop = wander_loop
     w.__file__ = os.path.abspath(__file__)                        # the sensor helper starts this file
 
 

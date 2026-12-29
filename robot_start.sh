@@ -4,7 +4,7 @@
 #
 #   bash ~/robot_start.sh                     # explore for 5 minutes
 #   bash ~/robot_start.sh --minutes 10        # options go on to wander.py
-#   bash ~/robot_start.sh --roam --minutes 30 # walk to open space, dodge things, box at people (roam.py)
+#   bash ~/robot_start.sh --roam              # walk to open space, dodge things, box at people (roam.py)
 #   bash ~/robot_start.sh --stand             # ONLY stand still until Ctrl+C (no sensors, no walking)
 #   bash ~/robot_start.sh --check --stand     # stand up and look, no walking
 #   bash ~/robot_start.sh --no-camera         # LiDAR only

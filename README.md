@@ -35,7 +35,7 @@ Its map is saved to ~/warehouse_map.png.
 
 ## Just walk around and dodge things (roam.py)
 
-    bash ~/robot_start.sh --roam --minutes 30
+    bash ~/robot_start.sh --roam      # until Ctrl+C; or --minutes 10
 
 Steers to the most open direction while it keeps walking; no plan, no covering the floor. Boxes at
 people the camera is sure of within 2.25 m (off: --no-dance).

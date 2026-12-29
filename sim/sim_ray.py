@@ -154,6 +154,7 @@ def send(state,vx=0,wz=0,vy=0):
 def hold(st,sec):
     for _ in range(int(sec*20)): send(st); ft.sleep(.05)
 buf=io.StringIO()
+sys.argv+=["--minutes",str(minutes)]                       # roam.py has no time limit by itself
 with contextlib.redirect_stdout(buf): w.wander_loop(a,L(),send,hold,True)
 out=buf.getvalue(); tr=np.array(R["tr"])
 # true score: share of the floor a robot can stand on that got within 1 m of it (in view)
