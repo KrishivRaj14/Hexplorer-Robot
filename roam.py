@@ -10,8 +10,8 @@ a person it stops, turns to them, boxes, and walks on.
      (1.5 m wide openings count most, so it stays out of alleys), and keep that heading
   3. closer than 0.6 m: stop and turn on the spot, left or right (all the way round
      only if less than 1.2 m is free ahead and to both sides); no room to turn: back up first
-  4. a person within 2.25 m that the CAMERA is sure of: greet.py (turn to them, check
-     0.7 m clear ahead, box 8 s, turn away from them and walk on). Off with --no-dance.
+  4. a person within 2.25 m that the CAMERA is sure of: greet.py (turn to where
+     they were, check 0.7 m clear ahead, box 8 s, turn away from them and walk on). Off with --no-dance.
 Only what the LiDAR sees right now counts (in 3 of its last 5 pictures, so noise is ignored).
 20 % faster than explore.py. Always ends lying down, like wander.py.
 """
@@ -30,6 +30,7 @@ TURN = 0.25               # rad/s
 FAR = 4.0                 # m: how far it looks
 LOOK_AT = 1.5             # m ahead of the nose: closer -> bend to the most open side
 TURN_AT = 0.60            # m ahead of the nose: closer -> turn on the spot (blind below 0.47)
+FRAMES = 3                # green in this many pictures in a row: box in that direction
 COOLDOWN = 2.0            # s after boxing before it does it again (until then people are obstacles)
 CAM_KEEP = 25.0           # s: low things only the camera saw
 HL, HW = w.ROBOT_HALF_LENGTH, w.ROBOT_HALF_WIDTH
@@ -121,14 +122,20 @@ class Roamer(explore.Mapper):
 
 class Boxer(greet.Greeter):
     """greet.py, but it only stops for people the camera is sure of (no stopping
-    to check boxes and poles), and waits COOLDOWN s before it does it again."""
+    to check boxes and poles): green in 3 pictures -> turn to where they were, check
+    for space, box. It does not track them after that. It waits COOLDOWN s before it does it again."""
 
     def spots(self, m):
+        if self.phase is not None:
+            return None, True                                    # locked on: no more tracking
         ppl, cam = super().spots(m)
         if ppl is not None:
-            ppl = [q for q in ppl if q[2]]                       # green only, also while turning to them
+            ppl = [q for q in ppl if q[2]]                       # green only
             if ppl:
                 self.green = (time.time(), ppl)
+            self.frames = (self.__dict__.get("frames", []) + [ppl])[-FRAMES:]
+            ppl = [q for q in ppl if len(self.frames) == FRAMES and all(
+                any(math.hypot(q[0] - o[0], q[1] - o[1]) < 0.6 for o in f) for f in self.frames)]
         return ppl, cam
 
     def ahead(self, cx, cy, yaw):
@@ -153,8 +160,7 @@ class Boxer(greet.Greeter):
         if msg["t"] != self.__dict__.get("room_t"):
             self.room_t = msg["t"]
             self.last5 = (self.__dict__.get("last5", []) + [msg["front"]])[-5:]
-        near = [p[0] - 0.13 for p in msg["people"] if p[2] and greet.in_punch_area(p[0] - 0.13, p[1])]
-        return min([m.get("front", 0.0), float(np.median(self.last5))] + near)
+        return min(m.get("front", 0.0), float(np.median(self.last5)))
 
     def step(self, m, cx, cy, busy):
         now = time.time()
@@ -165,6 +171,8 @@ class Boxer(greet.Greeter):
                 self.target[1] - cy, self.target[0] - cx) - m["yaw"]))) > 25:
             return self.no_room("no space to turn to them", now, cx, cy)
         was = self.phase
+        if was is not None:
+            self.sure_t, self.frames = now, []                   # was green: no second check
         out = super().step(m, cx, cy, busy or cooling)
         if was == "BACK" and self.phase is None:
             self.cool = now                                      # finished: people are obstacles for COOLDOWN s
