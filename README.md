@@ -41,6 +41,7 @@ Steers to the most open direction while it keeps walking; no plan, no covering t
 people the camera is sure of within 2.25 m (off: --no-dance).
 20 % faster than explore.py. Needs wander.py, explore.py, greet.py, dance.py, people_check.py,
 person_cam.py, cam_solid.py and hx_vision/ next to it.
+Started over SSH it watches the connection: laptop gone for 2 s = stands still, 5 s = lies down gently, motors off.
 The depth camera only counts solid things that stand on the floor, on any floor (cam_solid.py, test: sim/test_cam.py).
 
 ## Just stand still

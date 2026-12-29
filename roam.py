@@ -19,7 +19,10 @@ Only what the LiDAR sees right now counts (in 3 of its last 5 pictures, so noise
 """
 import math
 import os
+import re
+import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
@@ -38,6 +41,7 @@ SPACE_HUMAN = 0.55        # ... to people only this: just out of reach of its pu
 SPACE_BACK = 0.30         # m free behind
 FRAMES = 3                # green in this many pictures in a row: box in that direction
 COOLDOWN = 8.0            # s after boxing before it does it again (until then people are obstacles)
+LOST_STOP, LOST_DOWN = 2.0, 5.0      # s without the laptop (Wi-Fi gone): stand still / lie down
 CAM_KEEP = 25.0           # s: low things only the camera saw
 HL, HW = w.ROBOT_HALF_LENGTH, w.ROBOT_HALF_WIDTH
 DIRS = np.arange(-170, 181, 10)
@@ -228,6 +232,46 @@ class Boxer(greet.Greeter):
         return out
 
 
+class Laptop:
+    """Is the laptop still there? Looks at the SSH connection this was started from:
+    every bit of text sent to the laptop is acknowledged by it, so when nothing has been
+    acknowledged for a while the Wi-Fi (or the laptop) is gone. Needs nothing on the laptop."""
+
+    def __init__(self):
+        q = os.environ.get("SSH_CONNECTION", "").split()       # laptop address, its port, ours, our port
+        self.quiet, self.seen, self.t = 0.0, False, time.time()
+        self.cmd = ["ss", "-tniH", f"( sport = :{q[3]} and dport = :{q[1]} )"] if len(q) == 4 else None
+        if self.cmd:
+            self.check()
+        if self.seen:
+            threading.Thread(target=self.run, daemon=True).start()
+
+    def check(self):
+        try:
+            out = subprocess.run(self.cmd, capture_output=True, text=True, timeout=2).stdout
+        except (OSError, subprocess.SubprocessError):
+            return
+        if "ESTAB" in out:
+            k = re.search(r"lastack:(\d+)", out)
+            self.quiet, self.seen, self.t = int(k.group(1)) / 1000.0 if k else 0.0, True, time.time()
+        elif self.seen:
+            self.quiet = 99.0                                  # connection closed
+
+    def run(self):
+        while True:
+            try:
+                if sys.stdout.isatty():
+                    os.write(sys.stdout.fileno(), b"\0")       # invisible: something to acknowledge
+            except OSError:
+                pass
+            time.sleep(0.5)
+            self.check()
+
+    def lost(self):
+        """Seconds without the laptop (0 = fine, or not started over SSH)."""
+        return self.quiet + (time.time() - self.t if self.quiet > 1.0 else 0.0) if self.seen else 0.0
+
+
 class Driver:
     """Walking side, 20 times a second."""
 
@@ -236,6 +280,9 @@ class Driver:
         self.slow = min(a.slow_speed * FASTER, self.v)
         self.turn = max(a.turn_rate, TURN)
         self.a, self.state = a, "FORWARD"
+        self.laptop = Laptop()
+        w.say("Laptop watch: " + (f"ON (no connection for {LOST_DOWN:.0f} s: lies down by itself)" if self.laptop.seen
+                                  else "OFF (not started over SSH)"))
         self.greeter = _now["greeter"] = Boxer(w.say)
         self.head = None                 # the heading it keeps (world)
         self.meeting = self.last_m = None
@@ -258,6 +305,11 @@ class Driver:
 
     def step(self, m, use_cam):
         a, now = self.a, time.time()
+        gone = self.laptop.lost()
+        if gone > LOST_DOWN:
+            return 0.0, 0.0, 0.0, "", "STOPPED: lost the laptop (Wi-Fi?): lying down"
+        if gone > LOST_STOP and self.greeter.phase not in ("SHOW", "REST"):
+            return 0.0, 0.0, 0.0, "standing: no answer from the laptop (Wi-Fi?)", None
         boxing = self.greeter.phase in ("SHOW", "REST")
         bad = None if w.pose_ok(m) else "pose lost"
         if not bad:
