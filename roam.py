@@ -8,7 +8,8 @@ a person it stops, turns to them, boxes, and walks on.
   1. walk straight ahead
   2. something within 1.5 m ahead: bend to the most open direction while walking
      (1.5 m wide openings count most, so it stays out of alleys), and keep that heading
-  3. closer than 0.45 m: stop and turn on the spot; no room to turn: back up first
+  3. closer than 0.45 m: stop and turn on the spot, left or right (all the way round
+     only if less than 1.2 m is free ahead and to both sides); no room to turn: back up first
   4. a person within 2.25 m that the CAMERA is sure of: greet.py (turn to them, check
      0.7 m clear ahead, box 8 s, turn away from them and walk on). Off with --no-dance.
 Only things the LiDAR sees in 3 of 5 pictures count (noise is ignored).
@@ -159,6 +160,10 @@ class Driver:
         free, wide = np.array(m["free"]), np.array(m["wide"])
         sc = wide + 0.4 * free - np.abs(DIRS) / (180.0 if spot else 90.0)
         sc[np.abs(DIRS) < least if spot else (np.abs(DIRS) > 90) | (free < 0.6)] = -99
+        if spot:                         # turn round only if it is really closed in ahead and to both sides
+            front = np.abs(DIRS) <= 110
+            if (front & (np.abs(DIRS) >= least) & (free >= 1.2)).any():
+                sc[~front | (free < 1.2)] = -99
         return float(DIRS[int(np.argmax(sc))])
 
     def step(self, m, use_cam):
