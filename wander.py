@@ -1867,7 +1867,8 @@ def main():
         + (["--floor-mode"] if a.floor_mode else []) + (["--no-camera"] if a.no_camera else []),
         env=env)
     if a.view_port:
-        print(f"Live view: on the laptop, open  http://192.168.1.10:{a.view_port}  in a browser")
+        here = (os.environ.get("SSH_CONNECTION", "").split() + [""] * 3)[2] or "192.168.1.10"      # cable or Wi-Fi
+        print(f"Live view: on the laptop, open  http://{here}:{a.view_port}  in a browser")
     try:
         return run_check(a, link) if a.check else run_wander(a, link)
     except KeyboardInterrupt:

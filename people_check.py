@@ -681,7 +681,8 @@ def main():
     node.create_subscription(Image, "/camera/color/image_raw", on_color, qos)
     node.create_subscription(Imu, "/livox/imu", on_imu, qos)
     node.create_subscription(PointCloud2, "/livox/lidar", on_cloud, qos)
-    print("People check: the robot does not move. Picture: http://192.168.1.10:8081  (Ctrl+C to quit)",
+    here = (os.environ.get("SSH_CONNECTION", "").split() + [""] * 3)[2] or "192.168.1.10"      # cable or Wi-Fi
+    print(f"People check: the robot does not move. Picture: http://{here}:8081  (Ctrl+C to quit)",
           flush=True)
     try:
         rclpy.spin(node)

@@ -30,6 +30,8 @@
 #   4. run wander.py (Ctrl+C: the robot lies down; the sensors keep running)
 
 JETSON=robot@192.168.1.20
+# the address the laptop used to log in (cable or Wi-Fi): the web pages are there
+HERE=$(echo "$SSH_CONNECTION" | awk '{print $3}'); HERE=${HERE:-192.168.1.10}
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=5"
 USE_CAMERA=1
 RESTART=0
@@ -212,12 +214,12 @@ JEOF
 fi
 
 # ---- 4. run wander.py (the sensors keep running afterwards)
-say "all sensors running. Live view: http://192.168.1.10:8080"
+say "all sensors running. Live view: http://$HERE:8080"
 say "starting $SCRIPT ${WANDER_ARGS[*]}"
 source /opt/ros/humble/setup.bash
 if [ "$SCRIPT" = people_check.py ]; then
     export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp      # sensors only, no robot control
-    say "people picture: http://192.168.1.10:8081"
+    say "people picture: http://$HERE:8081"
 else
     source ~/robot_controller_release/ros2_packages/setup.bash
     export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
@@ -247,7 +249,7 @@ elif { [ "$SCRIPT" = explore.py ] || [ "$SCRIPT" = roam.py ]; } && [ "$DANCE" = 
     PEOPLE=$!
     trap : INT
     trap 'kill $PEOPLE 2>/dev/null' EXIT
-    say "people page: http://192.168.1.10:8081"
+    say "people page: http://$HERE:8081"
     python3 ~/"$SCRIPT" "${WANDER_ARGS[@]}"
 else
     python3 ~/"$SCRIPT" "${WANDER_ARGS[@]}"
