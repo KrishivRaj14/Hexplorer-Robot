@@ -36,7 +36,7 @@ SPACE = 0.75              # m free ahead for boxing (30 deg to each side) ...
 SPACE_HUMAN = 0.55        # ... to people only this: just out of reach of its punches (~0.5 m)
 SPACE_BACK = 0.30         # m free behind
 FRAMES = 3                # green in this many pictures in a row: box in that direction
-COOLDOWN = 2.0            # s after boxing before it does it again (until then people are obstacles)
+COOLDOWN = 8.0            # s after boxing before it does it again (until then people are obstacles)
 CAM_KEEP = 25.0           # s: low things only the camera saw
 HL, HW = w.ROBOT_HALF_LENGTH, w.ROBOT_HALF_WIDTH
 DIRS = np.arange(-170, 181, 10)
@@ -126,28 +126,31 @@ class Roamer(explore.Mapper):
 
 
 class Ears:
-    """The messages of people_check.py; while it boxes at people who stand closer than
-    0.75 m, only something closer than SPACE_HUMAN stops it."""
+    """The messages of people_check.py. While it boxes nothing stops it (Ctrl+C and the
+    gamepad do): the space was checked before."""
 
     def __init__(self, people):
-        self.inner, self.close_ok = people, False
+        self.inner = people
 
     def get(self):
         msg = self.inner.get()
-        if msg is not None and self.close_ok and msg.get("far", 9.0) >= SPACE_HUMAN:
-            msg = dict(msg, far=9.0)
-        return msg
+        return None if msg is None else dict(msg, far=9.0)
 
 
 class Boxer(greet.Greeter):
     """greet.py, but it only stops for people the camera is sure of (no stopping
     to check boxes and poles): green in 3 pictures -> turn to where they were, check
-    for space, box. It does not track them after that. It waits COOLDOWN s before it does it again."""
+    for space, box. While turning it aims at
+    the newest position; once it boxes, camera and LiDAR are ignored. It waits COOLDOWN s before it does it again."""
 
     def spots(self, m):
-        if self.phase is not None:
-            return None, True                                    # locked on: no more tracking
         ppl, cam = super().spots(m)
+        if self.phase is not None:                               # locked on: no need to see them again, but
+            if ppl:                                              # if it does, aim at the newest position
+                ppl = [q for q in ppl if q[2]]
+                if ppl:
+                    self.green = (time.time(), ppl)
+            return ppl, cam
         if ppl is not None:
             ppl = [q for q in ppl if q[2]]                       # green only
             if ppl:
@@ -177,6 +180,8 @@ class Boxer(greet.Greeter):
     def room(self, m):
         """Is there space? 0.75 m to things, 0.55 m to people (green when it locked on),
         0.3 m behind. The middle of 5 measurements, so noise does not cancel it."""
+        if self.phase == "SHOW":
+            return 9.0                                       # started: nothing stops it any more
         msg = self.people.get()
         if msg is None or "fp" not in msg:
             return 0.0
@@ -197,7 +202,6 @@ class Boxer(greet.Greeter):
         now = nearest(m.get("fp", []))
         thing = min(now[0], float(np.median([q[0] for q in self.last5])))
         human = min(now[1], float(np.median([q[1] for q in self.last5])))
-        self.people.close_ok = human < SPACE <= thing
         if thing >= SPACE and human >= SPACE_HUMAN and self.real_back >= SPACE_BACK:
             return max(greet.ROOM, min(thing, human))    # greet.py: enough
         return min(greet.ROOM - 0.01, thing, human)      # not enough
@@ -233,7 +237,7 @@ class Driver:
         self.a, self.state = a, "FORWARD"
         self.greeter = _now["greeter"] = Boxer(w.say)
         self.head = None                 # the heading it keeps (world)
-        self.meeting = None
+        self.meeting = self.last_m = None
         self.came = None                 # (x, y, yaw) where this straight bit of walking began
         self.dir, self.t0, self.picked, self.bad, self.stuck, self.back_xy = 1, 0.0, 0.0, None, None, None
 
@@ -253,10 +257,15 @@ class Driver:
 
     def step(self, m, use_cam):
         a, now = self.a, time.time()
+        boxing = self.greeter.phase in ("SHOW", "REST")
         bad = None if w.pose_ok(m) else "pose lost"
         if not bad:
             d, side, src = w.merge(m, use_cam)
             bad = src if d is None else None if m.get("free") else "no map yet"
+        if not bad:
+            self.last_m = m
+        elif boxing:
+            m, bad = self.last_m, None                            # boxing needs no sensors: finish it
         if bad:
             self.bad = self.bad or now
             if now - self.bad > a.grace + 2.0:
