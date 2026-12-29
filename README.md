@@ -37,8 +37,10 @@ Its map is saved to ~/warehouse_map.png.
 
     bash ~/robot_start.sh --roam --minutes 30
 
-Steers to the most open direction while it keeps walking; no plan, no covering the floor, no boxing.
-20 % faster than explore.py. Needs wander.py, explore.py, greet.py and dance.py next to it.
+Steers to the most open direction while it keeps walking; no plan, no covering the floor. Boxes at
+people the camera is sure of within 2.25 m (off: --no-dance).
+20 % faster than explore.py. Needs wander.py, explore.py, greet.py, dance.py, people_check.py,
+person_cam.py and hx_vision/ next to it.
 
 ## Just stand still
 

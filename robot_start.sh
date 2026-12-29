@@ -4,7 +4,7 @@
 #
 #   bash ~/robot_start.sh                     # explore for 5 minutes
 #   bash ~/robot_start.sh --minutes 10        # options go on to wander.py
-#   bash ~/robot_start.sh --roam --minutes 30 # just walk to open space and dodge things (roam.py)
+#   bash ~/robot_start.sh --roam --minutes 30 # walk to open space, dodge things, box at people (roam.py)
 #   bash ~/robot_start.sh --stand             # ONLY stand still until Ctrl+C (no sensors, no walking)
 #   bash ~/robot_start.sh --check --stand     # stand up and look, no walking
 #   bash ~/robot_start.sh --no-camera         # LiDAR only
@@ -236,7 +236,7 @@ if [ "$SCRIPT" = people_check.py ] && [[ " ${WANDER_ARGS[*]} " == *" --stand "* 
     ( source ~/robot_controller_release/ros2_packages/setup.bash
       export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
       exec python3 ~/stand_hold.py )
-elif [ "$SCRIPT" = explore.py ] && [ "$DANCE" = 1 ]; then
+elif { [ "$SCRIPT" = explore.py ] || [ "$SCRIPT" = roam.py ]; } && [ "$DANCE" = 1 ]; then
     # people_check.py finds the people, with low priority: walking comes first
     for f in people_check.py person_cam.py greet.py dance.py; do
         [ -f ~/$f ] || fail "~/$f is not on the robot - copy all files over with scp first"
@@ -246,7 +246,7 @@ elif [ "$SCRIPT" = explore.py ] && [ "$DANCE" = 1 ]; then
     trap : INT
     trap 'kill $PEOPLE 2>/dev/null' EXIT
     say "people page: http://192.168.1.10:8081"
-    python3 ~/explore.py "${WANDER_ARGS[@]}"
+    python3 ~/"$SCRIPT" "${WANDER_ARGS[@]}"
 else
     python3 ~/"$SCRIPT" "${WANDER_ARGS[@]}"
 fi

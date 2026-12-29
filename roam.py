@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """roam.py - for big open spaces: walk straight, and when something is ahead turn
-to the most open side and keep going. No plan, no covering the floor, no boxing.
+to the most open side and keep going. No plan, no covering the floor. When it meets
+a person it stops, turns to them, boxes, and walks on.
 
   bash ~/robot_start.sh --roam --minutes 30
 
@@ -8,6 +9,8 @@ to the most open side and keep going. No plan, no covering the floor, no boxing.
   2. something within 1.5 m ahead: bend to the most open direction while walking
      (1.5 m wide openings count most, so it stays out of alleys), and keep that heading
   3. closer than 0.45 m: stop and turn on the spot; no room to turn: back up first
+  4. a person within 2.25 m that the CAMERA is sure of: greet.py (turn to them, check
+     0.7 m clear ahead, box 8 s, turn away from them and walk on). Off with --no-dance.
 Only things the LiDAR sees in 3 of 5 pictures count (noise is ignored).
 20 % faster than explore.py. Always ends lying down, like wander.py.
 """
@@ -105,9 +108,35 @@ class Roamer(explore.Mapper):
                     r = dg - 5
                     break
             reach.append(r)
-        out.update(free=free, wide=wide, gap=round(float(a[2]) - HL, 2) if len(a) > 2 else 9.0,
+        z = greet.in_punch_area(P[:, 0] - HL, P[:, 1])            # room for boxing
+        z = np.sort(P[z, 0]) - HL
+        out.update(front=round(float(z[2]), 2) if len(z) > 2 else 9.0, free=free, wide=wide, gap=round(float(a[2]) - HL, 2) if len(a) > 2 else 9.0,
                    back=round(float(b[1]) - HL, 2) if len(b) > 1 else 9.0,
                    reach_l=reach[0], reach_r=reach[1])
+        return out
+
+
+class Boxer(greet.Greeter):
+    """greet.py, but it only stops for people the camera is sure of (no stopping
+    to check boxes and poles), and tries again 8 s after there was no room."""
+
+    def spots(self, m):
+        ppl, cam = super().spots(m)
+        if ppl is not None and self.phase is None:
+            ppl = [q for q in ppl if q[2]]
+        return ppl, cam
+
+    def step(self, m, cx, cy, busy):
+        now = time.time()
+        self.known = [k for k in self.known if k[3] != "later" or now - k[6] < 8.0]
+        if self.phase == "ROOM" and self.stuck_turn and abs(math.degrees(w.wrap(math.atan2(
+                self.target[1] - cy, self.target[0] - cx) - m["yaw"]))) > 25:
+            return self.no_room("no space to turn to them", now, cx, cy)
+        return super().step(m, cx, cy, busy)
+
+    def no_room(self, why, now, cx, cy):
+        out = super().no_room(why, now, cx, cy)
+        self.known[-1].append(now)
         return out
 
 
@@ -119,14 +148,17 @@ class Driver:
         self.slow = min(a.slow_speed * FASTER, self.v)
         self.turn = max(a.turn_rate, TURN)
         self.a, self.state = a, "FORWARD"
+        self.greeter = _now["greeter"] = Boxer(w.say)
         self.head = None                 # the heading it keeps (world)
+        self.meeting = None
+        self.came = None                 # (x, y, yaw) where this straight bit of walking began
         self.dir, self.t0, self.picked, self.bad, self.stuck, self.back_xy = 1, 0.0, 0.0, None, None, None
 
-    def open_way(self, m, spot):
-        """Most open direction, degrees from straight ahead."""
+    def open_way(self, m, spot, least=30):
+        """Most open direction, degrees from straight ahead (spot: at least that far off)."""
         free, wide = np.array(m["free"]), np.array(m["wide"])
         sc = wide + 0.4 * free - np.abs(DIRS) / (180.0 if spot else 90.0)
-        sc[np.abs(DIRS) < 30 if spot else (np.abs(DIRS) > 90) | (free < 0.6)] = -99
+        sc[np.abs(DIRS) < least if spot else (np.abs(DIRS) > 90) | (free < 0.6)] = -99
         return float(DIRS[int(np.argmax(sc))])
 
     def step(self, m, use_cam):
@@ -144,6 +176,15 @@ class Driver:
         x, y, yaw, gap, rl, rr = m["x"], m["y"], m["yaw"], m["gap"], m["reach_l"], m["reach_r"]
         if self.head is None:
             self.head = yaw
+        # 4. a person: greet.py takes over until it has boxed
+        g = self.greeter.step(m, x - w.LIDAR_AHEAD * math.cos(yaw), y - w.LIDAR_AHEAD * math.sin(yaw),
+                              busy=self.state == "BACKING")
+        if g is not None:
+            if self.greeter.phase == "BACK" and self.meeting != "BACK":        # done: walk away from them
+                self.head = self.greeter.home = w.wrap(yaw + math.radians(self.open_way(m, True, 70)))
+            self.meeting = self.greeter.phase
+            self.state, self.stuck = "FORWARD", None
+            return g[0], 0.0, g[1], g[2], None
         err = math.degrees(w.wrap(self.head - yaw))
         free = np.array(m["free"])
         way = float(np.interp(err, DIRS, free)) if abs(err) < 170 else 0.0     # free along its heading
@@ -151,8 +192,8 @@ class Driver:
         if self.stuck is None or math.hypot(x - self.stuck[0], y - self.stuck[1]) > 0.15 \
                 or abs(w.wrap(yaw - self.stuck[2])) > 0.35:
             self.stuck = (x, y, yaw, now)
-        elif now - self.stuck[3] > 30.0:
-            return 0.0, 0.0, 0.0, "", "STOPPED: boxed in, could not move for 30 s"
+        elif now - self.stuck[3] > 60.0:
+            return 0.0, 0.0, 0.0, "", "STOPPED: boxed in, could not move for 60 s"
 
         if self.state == "BACKING":
             gone = math.hypot(x - self.back_xy[0], y - self.back_xy[1])
@@ -182,11 +223,15 @@ class Driver:
                 if room < min(n, 15):
                     if other >= min(360 - n, 179):                             # free the other way round
                         self.dir = -self.dir
-                    elif m["back"] > 0.2:
-                        self.state, self.back_xy, self.t0 = "BACKING", (x, y), now
+                    elif m["back"] > 0.2 and self.came and abs(w.wrap(yaw - self.came[2])) < 0.4 \
+                            and math.hypot(x - self.came[0], y - self.came[1]) > 0.4:
+                        # it is blind behind: back up once, over ground it just walked
+                        self.state, self.back_xy, self.t0, self.came = "BACKING", (x, y), now, None
                     elif gap > 0.2:
                         return a.back_speed, 0.0, 0.0, "no room to turn: a bit ahead first", None
-                    return 0.0, 0.0, 0.0, "", None
+                    elif other > max(room, 15):
+                        self.dir = -self.dir
+                    return 0.0, 0.0, 0.0, "standing: waiting for room", None
                 return 0.0, 0.0, self.dir * self.turn, f"TURNING to open space, {n:.0f} deg to go", None
 
         # 2. something ahead: new heading, and keep it
@@ -196,6 +241,8 @@ class Driver:
                 self.head, self.picked, err = w.wrap(yaw + math.radians(dg)), now, dg
 
         # 1. walk along the heading
+        if self.came is None or abs(w.wrap(yaw - self.came[2])) > 0.4:
+            self.came = (x, y, yaw)
         wz = max(-self.turn, min(self.turn, 1.2 * math.radians(err)))
         if (rl if wz > 0 else rr) < 20:
             wz = 0.0                                                           # past the corner first
