@@ -30,7 +30,7 @@ TURN = 0.25               # rad/s
 FAR = 4.0                 # m: how far it looks
 LOOK_AT = 1.5             # m ahead of the nose: closer -> bend to the most open side
 TURN_AT = 0.60            # m ahead of the nose: closer -> turn on the spot (blind below 0.47)
-COOLDOWN = 5.0            # s after boxing before it does it again (until then people are obstacles)
+COOLDOWN = 2.0            # s after boxing before it does it again (until then people are obstacles)
 CAM_KEEP = 25.0           # s: low things only the camera saw
 HL, HW = w.ROBOT_HALF_LENGTH, w.ROBOT_HALF_WIDTH
 DIRS = np.arange(-170, 181, 10)
@@ -121,7 +121,7 @@ class Roamer(explore.Mapper):
 
 class Boxer(greet.Greeter):
     """greet.py, but it only stops for people the camera is sure of (no stopping
-    to check boxes and poles), and waits 5 s before it does it again."""
+    to check boxes and poles), and waits COOLDOWN s before it does it again."""
 
     def spots(self, m):
         ppl, cam = super().spots(m)
@@ -167,7 +167,7 @@ class Boxer(greet.Greeter):
         was = self.phase
         out = super().step(m, cx, cy, busy or cooling)
         if was == "BACK" and self.phase is None:
-            self.cool = now                                      # finished: people are obstacles for 5 s
+            self.cool = now                                      # finished: people are obstacles for COOLDOWN s
         return out
 
 
