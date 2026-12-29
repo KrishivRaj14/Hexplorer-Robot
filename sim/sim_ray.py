@@ -33,6 +33,8 @@ WORLDS=dict(house=(house(False),[(1,.8,0),(9,.8,math.pi),(5,3.5,-1.57),(4.5,-2,1
             alley=([(0,0,0,9),(0,9,16,9),(16,9,16,0),(16,0,1.1,0),(1.1,0,1.1,-5),(0,0,0,-5),(0,-5,1.1,-5)]+box(3,2,4,2.6)+box(9,5,10,6),[(.6,1.2,-1.57),(.55,-2,-1.57),(8,3,0)],[]),
             spotr=(box(-7,-10,9,5)+[(-2.5,.75,1.3,.75),(.1,.75,.1,1.6),(2.2,1.6,3.5,1.7)]+box(1.27,-.87,1.7,.36)+box(1.1,-2.07,1.9,-1.27),[(-.3,0,0)],[]),
             spotl=(box(-6,-3,9,9)+[(-1.6,-1.6,.6,-.75),(.6,-.75,1.0,-.35)]+box(.75,-.35,.95,.05)+[(.95,-.3,1.45,-.12)],[(-.3,0,0)],[]),
+            # people around: something 1.2 m ahead, one ahead left, one left, one behind right; free to the right
+            spotc=(box(-7,-6,7,6)+box(1.15,-.55,1.4,.05)+box(.8,.45,1.25,.7)+box(.15,.95,.65,1.3)+box(-.95,-1.1,-.35,-.65)+[(-3,-.6,-.8,-1.0),(-.8,-1.4,1,-2.4)],[(-.3,0,0)],[]),
             ware=(ware(),[(1.5,1.2,0),(18.7,1.2,3.1),(10,4.2,1.57),(1.5,11,-.5)],[]))
 segs,starts,low=WORLDS[sys.argv[2]]; start=starts[int(sys.argv[3])]; minutes=float(sys.argv[4]); pic=sys.argv[5] if len(sys.argv)>5 else None
 rng=np.random.default_rng(int(sys.argv[6]) if len(sys.argv)>6 else 0)
@@ -133,7 +135,7 @@ if EXP and "PEOPLE" in os.environ:                    # x,y,h (human) or x,y,t (
                 g_=mod._now["greeter"]; z=mod.greet.in_punch_area(ah,sd); fr=ah[z].min() if z.any() else 9.; far=ah[z&(ah>.5)].min() if (z&(ah>.5)).any() else 9.
                 if "INTRUDE" in os.environ and g_.show=="box" and ft.t-g_.show_t>3: far=.6
                 if g_.show=="box": BOX.append((min(fr,9.),abs(math.degrees(w.wrap(math.atan2(g_.target[1]-R["y"],g_.target[0]-R["x"])-yw)))))
-                s.m=dict(t=ft.t,cam=True,people=out,front=fr,far=far)
+                s.m=dict(t=ft.t,cam=True,people=out,front=fr,far=far,fp=[[float(u+.13),float(v)] for u,v in zip(ah[z&(ah<.9)],sd[z&(ah<.9)])])
             return s.m
     mod.greet.People=FP
 class L:

@@ -632,7 +632,9 @@ def main():
         near_, far_ = np.sort(nose[z_]), np.sort(nose[z_ & (nose > 0.5)])
         front = float(near_[4]) if len(near_) > 4 else 9.0
         front_far = float(far_[11]) if len(far_) > 11 else 9.0     # beyond the reach of its own punches
-        out_sock.sendto(json.dumps(dict(t=now, cam=cam_ok, front=round(front, 2), far=round(front_far, 2), people=[
+        q_, n_ = np.unique(np.round(pl[z_ & (nose < 0.9), :2] / 0.05), axis=0, return_counts=True)
+        fp = [[round(float(a_) * 0.05, 2), round(float(b_) * 0.05, 2)] for a_, b_ in q_[n_ >= 2][:200]]
+        out_sock.sendto(json.dumps(dict(t=now, cam=cam_ok, fp=fp, front=round(front, 2), far=round(front_far, 2), people=[
             [round(float(c_["x"]), 2), round(float(c_["y"]), 2), int(any(c_ is q_ for q_ in sure))] for c_ in sure + maybe])).encode(),
             ("127.0.0.1", 45690))                               # for greet.py
         st["html"] = listing(sure, maybe, no, info)

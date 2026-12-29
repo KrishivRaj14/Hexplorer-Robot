@@ -11,7 +11,7 @@ a person it stops, turns to them, boxes, and walks on.
   3. closer than 0.6 m: stop and turn on the spot, left or right (all the way round
      only if less than 1.2 m is free ahead and to both sides); no room to turn: back up first
   4. a person within 2.25 m that the CAMERA is sure of: greet.py (turn to where
-     they were, check 0.7 m clear ahead, box 8 s, turn away from them and walk on). Off with --no-dance.
+     they were, check 0.75 m clear ahead (0.55 m to people) and 0.3 m behind, box 8 s, turn away from them and walk on). Off with --no-dance.
 Only what the LiDAR sees right now counts (in 3 of its last 5 pictures, so noise is ignored).
 20 % faster than explore.py. Always ends lying down, like wander.py.
 """
@@ -30,6 +30,9 @@ TURN = 0.25               # rad/s
 FAR = 4.0                 # m: how far it looks
 LOOK_AT = 1.5             # m ahead of the nose: closer -> bend to the most open side
 TURN_AT = 0.60            # m ahead of the nose: closer -> turn on the spot (blind below 0.47)
+SPACE = 0.75              # m free ahead for boxing (30 deg to each side) ...
+SPACE_HUMAN = 0.55        # ... to people only this: just out of reach of its punches (~0.5 m)
+SPACE_BACK = 0.30         # m free behind
 FRAMES = 3                # green in this many pictures in a row: box in that direction
 COOLDOWN = 2.0            # s after boxing before it does it again (until then people are obstacles)
 CAM_KEEP = 25.0           # s: low things only the camera saw
@@ -111,13 +114,27 @@ class Roamer(explore.Mapper):
                     r = dg - 5
                     break
             reach.append(r)
-        z = greet.in_punch_area(P[:, 0] - HL, P[:, 1])            # room for boxing
-        z = np.sort(P[z, 0]) - HL
-        out.update(front=round(float(z[2]), 2) if len(z) > 2 else 9.0, free=free, wide=wide, gap=round(float(a[2]) - HL, 2) if len(a) > 2 else 9.0,
+        z = P[greet.in_punch_area(P[:, 0] - HL, P[:, 1]) & (P[:, 0] - HL < 0.9)]      # room for boxing
+        z = np.unique(np.round(z / 0.05), axis=0)[:150] * 0.05
+        out.update(fp=[[round(float(q[0]) - w.LIDAR_AHEAD, 2), round(float(q[1]), 2)] for q in z], free=free, wide=wide, gap=round(float(a[2]) - HL, 2) if len(a) > 2 else 9.0,
                    back=min(out["back"],     # (map: it is blind right behind itself)
                                                round(float(b[1]) - HL, 2) if len(b) > 1 else 9.0),
                    reach_l=reach[0], reach_r=reach[1])
         return out
+
+
+class Ears:
+    """The messages of people_check.py; while it boxes at people who stand closer than
+    0.75 m, only something closer than SPACE_HUMAN stops it."""
+
+    def __init__(self, people):
+        self.inner, self.close_ok = people, False
+
+    def get(self):
+        msg = self.inner.get()
+        if msg is not None and self.close_ok and msg.get("far", 9.0) >= SPACE_HUMAN:
+            msg = dict(msg, far=9.0)
+        return msg
 
 
 class Boxer(greet.Greeter):
@@ -151,16 +168,37 @@ class Boxer(greet.Greeter):
                 return b
         return None
 
+    def __init__(self, say=print):
+        super().__init__(say)
+        self.people, self.last5, self.room_t = Ears(self.people), [], None
+
     def room(self, m):
-        """Clear space ahead (the person too: 0.7 m to them). The middle of the last 5
-        measurements, so one noisy one does not cancel the boxing."""
+        """Is there space? 0.75 m to things, 0.55 m to people (green when it locked on),
+        0.3 m behind. The middle of 5 measurements, so noise does not cancel it."""
         msg = self.people.get()
-        if msg is None or "front" not in msg:
+        if msg is None or "fp" not in msg:
             return 0.0
-        if msg["t"] != self.__dict__.get("room_t"):
+        c, s = math.cos(m["yaw"]), math.sin(m["yaw"])
+
+        def nearest(pts):                                # -> (nearest thing, nearest human)
+            thing = human = 9.0
+            for px, py in pts:                           # LiDAR frame; the nose is 0.13 m ahead of it
+                wx, wy = m["x"] + c * px - s * py, m["y"] + s * px + c * py
+                if any(math.hypot(wx - q[0], wy - q[1]) < 0.45 for q in self.green[1]):
+                    human = min(human, px - 0.13)
+                else:
+                    thing = min(thing, px - 0.13)
+            return thing, human
+        if msg["t"] != self.room_t:
             self.room_t = msg["t"]
-            self.last5 = (self.__dict__.get("last5", []) + [msg["front"]])[-5:]
-        return min(m.get("front", 0.0), float(np.median(self.last5)))
+            self.last5 = (self.last5 + [nearest(msg["fp"])])[-5:]
+        now = nearest(m.get("fp", []))
+        thing = min(now[0], float(np.median([q[0] for q in self.last5])))
+        human = min(now[1], float(np.median([q[1] for q in self.last5])))
+        self.people.close_ok = human < SPACE <= thing
+        if thing >= SPACE and human >= SPACE_HUMAN and self.real_back >= SPACE_BACK:
+            return max(greet.ROOM, min(thing, human))    # greet.py: enough
+        return min(greet.ROOM - 0.01, thing, human)      # not enough
 
     def step(self, m, cx, cy, busy):
         now = time.time()
@@ -170,9 +208,13 @@ class Boxer(greet.Greeter):
         if self.phase == "ROOM" and self.stuck_turn and abs(math.degrees(w.wrap(math.atan2(
                 self.target[1] - cy, self.target[0] - cx) - m["yaw"]))) > 25:
             return self.no_room("no space to turn to them", now, cx, cy)
+        if self.phase == "ROOM" and m["back"] < SPACE_BACK and now - self.t0 > 1.5:
+            return self.no_room(f"only {max(m['back'], 0):.1f} m behind", now, cx, cy)
+        m0, m = m, dict(m, back=m["back"] + (0.25 - SPACE_BACK - 0.05 if self.phase == "ROOM" else 0.0))
         was = self.phase
         if was is not None:
             self.sure_t, self.frames = now, []                   # was green: no second check
+        self.real_back = m0["back"]
         out = super().step(m, cx, cy, busy or cooling)
         if was == "BACK" and self.phase is None:
             self.cool = now                                      # finished: people are obstacles for COOLDOWN s
@@ -198,6 +240,9 @@ class Driver:
         free, wide = np.array(m["free"]), np.array(m["wide"])
         sc = wide + 0.4 * free - np.abs(DIRS) / (180.0 if spot else 90.0)
         sc[np.abs(DIRS) < least if spot else (np.abs(DIRS) > 90) | (free < 0.6)] = -99
+        ok = (np.abs(DIRS) <= 90) & (free >= LOOK_AT + 0.3)
+        if not spot and ok.any():        # blocked ahead, free to the side: that side, even if not very wide
+            sc[~ok] = -99
         if spot:                         # turn round only if it is really closed in ahead and to both sides
             front = np.abs(DIRS) <= 110
             if (front & (np.abs(DIRS) >= least) & (free >= 1.2)).any():
