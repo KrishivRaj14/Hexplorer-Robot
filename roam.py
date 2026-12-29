@@ -8,11 +8,11 @@ a person it stops, turns to them, boxes, and walks on.
   1. walk straight ahead
   2. something within 1.5 m ahead: bend to the most open direction while walking
      (1.5 m wide openings count most, so it stays out of alleys), and keep that heading
-  3. closer than 0.45 m: stop and turn on the spot, left or right (all the way round
+  3. closer than 0.6 m: stop and turn on the spot, left or right (all the way round
      only if less than 1.2 m is free ahead and to both sides); no room to turn: back up first
   4. a person within 2.25 m that the CAMERA is sure of: greet.py (turn to them, check
      0.7 m clear ahead, box 8 s, turn away from them and walk on). Off with --no-dance.
-Only things the LiDAR sees in 3 of 5 pictures count (noise is ignored).
+Only what the LiDAR sees right now counts (in 3 of its last 5 pictures, so noise is ignored).
 20 % faster than explore.py. Always ends lying down, like wander.py.
 """
 import math
@@ -29,8 +29,7 @@ FASTER = 1.2              # x the speed of explore.py (0.18 -> 0.216 m/s, close 
 TURN = 0.25               # rad/s
 FAR = 4.0                 # m: how far it looks
 LOOK_AT = 1.5             # m ahead of the nose: closer -> bend to the most open side
-TURN_AT = 0.45            # m ahead of the nose: closer -> turn on the spot
-BLIND = 1.0               # m around the LiDAR where it does not see everything itself
+TURN_AT = 0.60            # m ahead of the nose: closer -> turn on the spot (blind below 0.47)
 CAM_KEEP = 25.0           # s: low things only the camera saw
 HL, HW = w.ROBOT_HALF_LENGTH, w.ROBOT_HALF_WIDTH
 DIRS = np.arange(-170, 181, 10)
@@ -64,17 +63,16 @@ class Roamer(explore.Mapper):
         return pts[n >= min(3, len(old))]
 
     def update(self, x, y, yaw, mem, pts):
+        for k in [k for k, e in mem.cells.items() if time.time() - e[0] > 1.0]:
+            del mem.cells[k]                         # no memory (blue squares): only what it sees now
         c, s = math.cos(yaw), math.sin(yaw)
         pts = self.steady(x, y, c, s, pts)
         out = super().update(x, y, yaw, mem, pts)
         cx, cy = x - w.LIDAR_AHEAD * c, y - w.LIDAR_AHEAD * s
         now = time.time()
         P = [np.c_[pts[:, 0] + w.LIDAR_AHEAD, pts[:, 1]]] if len(pts) else []     # now
-        # remembered (up to 15 s): only what is too close for the LiDAR to see; further
-        # away it must have been seen in the last second, else it was noise or it left
         far = []
-        keep = [(i, j) for (i, j), e in mem.cells.items() if now - e[0] < 1.0
-                or math.hypot((i + 0.5) * mem.cell - x, (j + 0.5) * mem.cell - y) < BLIND]
+        keep = list(mem.cells)                       # seen in the last second
         if keep:
             far.append((np.array(keep, float) + 0.5) * mem.cell)
         low = [self.xy(i, j) for (i, j), t in self.cam_cells.items() if now - t < CAM_KEEP]
