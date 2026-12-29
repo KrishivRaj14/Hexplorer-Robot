@@ -240,6 +240,7 @@ class Laptop:
     def __init__(self):
         q = os.environ.get("SSH_CONNECTION", "").split()       # laptop address, its port, ours, our port
         self.quiet, self.seen, self.t = 0.0, False, time.time()
+        self.start = time.time()           # silence before this does not count (nothing was sent then)
         self.cmd = ["ss", "-tniH", f"( sport = :{q[3]} and dport = :{q[1]} )"] if len(q) == 4 else None
         if self.cmd:
             self.check()
@@ -253,7 +254,8 @@ class Laptop:
             return
         if "ESTAB" in out:
             k = re.search(r"lastack:(\d+)", out)
-            self.quiet, self.seen, self.t = int(k.group(1)) / 1000.0 if k else 0.0, True, time.time()
+            self.seen, self.t = True, time.time()
+            self.quiet = min(int(k.group(1)) / 1000.0 if k else 0.0, self.t - self.start)
         elif self.seen:
             self.quiet = 99.0                                  # connection closed
 
