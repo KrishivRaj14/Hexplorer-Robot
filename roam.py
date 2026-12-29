@@ -30,6 +30,7 @@ TURN = 0.25               # rad/s
 FAR = 4.0                 # m: how far it looks
 LOOK_AT = 1.5             # m ahead of the nose: closer -> bend to the most open side
 TURN_AT = 0.60            # m ahead of the nose: closer -> turn on the spot (blind below 0.47)
+COOLDOWN = 5.0            # s after boxing before it does it again (until then people are obstacles)
 CAM_KEEP = 25.0           # s: low things only the camera saw
 HL, HW = w.ROBOT_HALF_LENGTH, w.ROBOT_HALF_WIDTH
 DIRS = np.arange(-170, 181, 10)
@@ -120,7 +121,7 @@ class Roamer(explore.Mapper):
 
 class Boxer(greet.Greeter):
     """greet.py, but it only stops for people the camera is sure of (no stopping
-    to check boxes and poles), and tries again 8 s after there was no room."""
+    to check boxes and poles), and waits 5 s before it does it again."""
 
     def spots(self, m):
         ppl, cam = super().spots(m)
@@ -133,6 +134,8 @@ class Boxer(greet.Greeter):
     def ahead(self, cx, cy, yaw):
         """Bearing (deg) of a green person up to 3.5 m ahead it has not boxed yet, or None:
         walk to them instead of dodging them."""
+        if time.time() - self.__dict__.get("cool", 0.0) < COOLDOWN:
+            return None                                          # just an obstacle now
         t, ppl = self.__dict__.get("green", (0.0, []))
         for px, py, _ in ppl if time.time() - t < 1.0 else []:
             b = math.degrees(w.wrap(math.atan2(py - cy, px - cx) - yaw))
@@ -155,15 +158,16 @@ class Boxer(greet.Greeter):
 
     def step(self, m, cx, cy, busy):
         now = time.time()
-        self.known = [k for k in self.known if k[3] != "later" or now - k[6] < 8.0]
+        cooling = now - self.__dict__.get("cool", 0.0) < COOLDOWN
+        if self.phase is None and not cooling:
+            self.known = []                                      # everybody can be boxed at again
         if self.phase == "ROOM" and self.stuck_turn and abs(math.degrees(w.wrap(math.atan2(
                 self.target[1] - cy, self.target[0] - cx) - m["yaw"]))) > 25:
             return self.no_room("no space to turn to them", now, cx, cy)
-        return super().step(m, cx, cy, busy)
-
-    def no_room(self, why, now, cx, cy):
-        out = super().no_room(why, now, cx, cy)
-        self.known[-1].append(now)
+        was = self.phase
+        out = super().step(m, cx, cy, busy or cooling)
+        if was == "BACK" and self.phase is None:
+            self.cool = now                                      # finished: people are obstacles for 5 s
         return out
 
 
