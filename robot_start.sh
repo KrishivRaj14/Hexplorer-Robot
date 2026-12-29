@@ -239,6 +239,7 @@ if [ "$SCRIPT" = people_check.py ] && [[ " ${WANDER_ARGS[*]} " == *" --stand "* 
 elif { [ "$SCRIPT" = explore.py ] || [ "$SCRIPT" = roam.py ]; } && [ "$DANCE" = 1 ]; then
     # people_check.py finds the people, with low priority: walking comes first
     GREEN=""; if [ "$SCRIPT" = roam.py ]; then GREEN=--green; fi      # only sure ones
+    [ "$SCRIPT" != roam.py ] || [ -f ~/cam_solid.py ] || fail "~/cam_solid.py is not on the robot - copy it over with scp first"
     for f in people_check.py person_cam.py greet.py dance.py; do
         [ -f ~/$f ] || fail "~/$f is not on the robot - copy all files over with scp first"
     done

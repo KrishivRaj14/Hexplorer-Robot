@@ -12,6 +12,7 @@ a person it stops, turns to them, boxes, and walks on.
      only if less than 1.2 m is free ahead and to both sides); no room to turn: back up first
   4. a person within 2.25 m that the CAMERA is sure of: greet.py (turn to where
      they were, check 0.75 m clear ahead (0.55 m to people) and 0.3 m behind, box 8 s, turn away from them and walk on). Off with --no-dance.
+The camera adds low things, but never the floor, whatever floor it is (cam_solid.py).
 Only what the LiDAR sees right now counts (in 3 of its last 5 pictures, so noise is ignored).
 20 % faster than explore.py. Always ends lying down, like wander.py.
 """
@@ -22,6 +23,7 @@ import time
 
 import numpy as np
 
+import cam_solid
 import explore
 from explore import _cam, _now, greet, w  # noqa: F401  (the simulator uses them)
 
@@ -342,8 +344,26 @@ class Driver:
             f"{'SLOW' if close else 'WALKING'}, {min(gap, FAR):.1f} m free ahead", None
 
 
+_solid = cam_solid.Solid()
+
+
+def cam_analyze(depth_mm):
+    """Instead of wander.py's: only solid things that stand on the floor (cam_solid.py)."""
+    strips, now = _solid.look(depth_mm), time.time()
+    _solid.sample(depth_mm, strips)
+    best, side = None, 0
+    for v, an in zip(strips, w.strip_angles()):
+        off = v * math.tan(an) if v is not None else 9.0
+        if abs(off) < w.PATH_HALF and (best is None or v < best):
+            best, side = v, 1 if off > 0.08 else -1 if off < -0.08 else 0
+    if _cam["t"]:
+        _cam["every"] = 0.8 * _cam["every"] + 0.2 * min(now - _cam["t"], 1.0)
+    _cam.update(n=_cam["n"] + 1, t=now, strips=strips)
+    return dict(c_front=best, c_side=side, c_strips=strips)
+
+
 def plug_in():
-    w.Explorer, w.Brain = Roamer, Driver
+    w.Explorer, w.Brain, w.cam_analyze = Roamer, Driver, cam_analyze
     w.__file__ = os.path.abspath(__file__)                        # the sensor helper starts this file
 
 
